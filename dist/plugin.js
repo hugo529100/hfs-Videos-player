@@ -1,5 +1,5 @@
 exports.description = "A simplified & lightweight Video.js player plugin, modified from VenB304/videojs-player.";
-exports.version = 3.8;
+exports.version = 3.9;
 exports.apiRequired = 10.0;
 exports.repo = "Hug3O/Videos-player+";
 exports.frontend_css = [
@@ -83,6 +83,13 @@ exports.config = {
         type: 'number', defaultValue: 3, min: 1,
         label: "Double Tap Seconds",
         helperText: "Time skipped per double-tap.",
+        frontend: true
+    },
+    longPressSpeedRate: {
+        showIf: x => x.config_tab === 'interaction',
+        type: 'number', defaultValue: 2, min: 1.25, max: 4, step: 0.25,
+        label: "Long-Press Playback Rate",
+        helperText: "Playback speed while the video is held (default 2).",
         frontend: true
     },
 

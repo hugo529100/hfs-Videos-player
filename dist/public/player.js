@@ -53,6 +53,7 @@
             resumePlayback: rawConfig.resumePlayback ?? true,
             scrollSeekStep: parseFloat(rawConfig.scrollSeekStep) || 1,
             doubleTapSeekSeconds: parseInt(rawConfig.doubleTapSeekSeconds) || 10,
+            longPressSpeedRate: Math.min(4, Math.max(1.25, parseFloat(rawConfig.longPressSpeedRate) || 2)),
             errorStyle: rawConfig.errorStyle || 'overlay',
             inactivityTimeout: parseInt(rawConfig.inactivityTimeout) || 2000,
             enable_ffmpeg_transcoding: rawConfig.enable_ffmpeg_transcoding ?? false,
@@ -218,7 +219,10 @@
             seekFastForward.target = target;
             seekFastForward.startTime = current;
             seekFastForward.stacks = 1;
-            seekFastForward.savedRate = player.playbackRate() || 1;
+            // Always return to normal speed. The current rate may be a temporary
+            // long-press speed (e.g. 2×); restoring that after a double-tap seek
+            // used to leave playback stuck fast.
+            seekFastForward.savedRate = 1;
             seekHint.total = 0;
             seekHint.lastAt = 0;
 
@@ -2910,6 +2914,203 @@ const compareByNumbersThenDate = (a, b) => {
             ]);
         };
 
+        // Long-press on the video surface = temporary 2× playback.
+        // Registered before setupMobileGestures, so this touchend handler runs
+        // first and can suppress the normal tap-to-play/pause on release.
+        const setupLongPressSpeed = (player, notify) => {
+            if (!player || !player.el()) return;
+            const el = player.el();
+            const HOLD_MS = 450;
+            const RATE = C.longPressSpeedRate;
+            const MOVE_CANCEL = 10;
+            const coarsePointer = (() => {
+                try {
+                    return !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+                } catch (e) {
+                    return false;
+                }
+            })();
+
+            let holdTimer = null;
+            let holdActive = false;
+            let holdAttempted = false;
+            let startX = 0;
+            let startY = 0;
+            let prevRate = 1;
+            let clickTimer = null;
+
+            const clearHoldTimer = () => {
+                if (holdTimer) {
+                    clearTimeout(holdTimer);
+                    holdTimer = null;
+                }
+            };
+
+            const isIgnoredTarget = (target) => {
+                if (!target || !target.closest) return false;
+                return !!(
+                    target.closest('.vjs-control-bar') ||
+                    target.closest('.vjs-progress-control') ||
+                    target.closest('.vjs-progress-holder') ||
+                    target.closest('.vjs-seek-bar') ||
+                    target.closest('.vjs-menu') ||
+                    target.closest('.vjs-playlist') ||
+                    target.closest('.vjs-playlist-handle') ||
+                    target.closest('button') ||
+                    target.closest('a')
+                );
+            };
+
+            const suppressTapOnce = () => {
+                el.__vjsSuppressTap = true;
+            };
+
+            const suppressClick = () => {
+                el.__vjsSuppressClick = true;
+                if (clickTimer) clearTimeout(clickTimer);
+                clickTimer = setTimeout(() => {
+                    el.__vjsSuppressClick = false;
+                    clickTimer = null;
+                }, 700);
+            };
+
+            const restoreRate = () => {
+                if (!holdActive) return;
+                holdActive = false;
+                try {
+                    const rate = prevRate > 0 ? prevRate : 1;
+                    if (player && !player.isDisposed()) {
+                        player.playbackRate(rate);
+                        notify(
+                            player,
+                            rate === 1 ? 'Normal Speed' : `${rate}× Speed`,
+                            'info',
+                            600
+                        );
+                    }
+                } catch (e) {}
+            };
+
+            const onTouchStart = (e) => {
+                if (e.touches.length !== 1) return;
+                if (isIgnoredTarget(e.target)) return;
+                const touch = e.touches[0];
+                startX = touch.clientX;
+                startY = touch.clientY;
+                clearHoldTimer();
+                holdActive = false;
+                holdAttempted = false;
+                holdTimer = setTimeout(() => {
+                    holdTimer = null;
+                    if (!player || player.isDisposed()) return;
+                    if (player.paused()) {
+                        // A long press while paused does nothing, but it must not
+                        // turn into a play/pause tap on release.
+                        holdAttempted = true;
+                        suppressTapOnce();
+                        return;
+                    }
+                    // Do not inherit a temporary fast-forward scan rate as the
+                    // "normal" rate; that used to leave the player stuck at 2×.
+                    if (seekFastForward.player === player) seekFastForwardStop('cancel');
+                    prevRate = player.playbackRate() || 1;
+                    holdActive = true;
+                    try {
+                        player.playbackRate(RATE);
+                    } catch (e) {}
+                    suppressTapOnce();
+                    notify(player, `${RATE}× Speed`, 'info', 700);
+                }, HOLD_MS);
+            };
+
+            const onTouchMove = (e) => {
+                if (!holdTimer && !holdActive && !holdAttempted) return;
+                if (e.touches.length !== 1) {
+                    clearHoldTimer();
+                    restoreRate();
+                    return;
+                }
+                const touch = e.touches[0];
+                if (Math.abs(touch.clientX - startX) > MOVE_CANCEL || Math.abs(touch.clientY - startY) > MOVE_CANCEL) {
+                    clearHoldTimer();
+                    if (holdActive) {
+                        restoreRate();
+                        suppressClick();
+                    } else {
+                        holdAttempted = false;
+                    }
+                }
+            };
+
+            const onTouchEnd = () => {
+                clearHoldTimer();
+                if (holdActive) {
+                    restoreRate();
+                    suppressTapOnce();
+                    suppressClick();
+                    holdAttempted = false;
+                    return;
+                }
+                if (holdAttempted) {
+                    holdAttempted = false;
+                    suppressClick();
+                }
+            };
+
+            const onTouchCancel = () => {
+                clearHoldTimer();
+                restoreRate();
+                holdAttempted = false;
+            };
+
+            const onContextMenu = (e) => {
+                if (holdActive || coarsePointer || e.pointerType === 'touch' || e.pointerType === 'pen') {
+                    e.preventDefault();
+                }
+            };
+
+            const onClickCapture = (e) => {
+                if (el.__vjsSuppressClick) {
+                    el.__vjsSuppressClick = false;
+                    e.preventDefault();
+                    e.stopPropagation();
+                }
+            };
+
+            const onSelectStart = (e) => {
+                if (holdActive) e.preventDefault();
+            };
+
+            const opts = { capture: true, passive: false };
+            el.addEventListener('touchstart', onTouchStart, opts);
+            el.addEventListener('touchmove', onTouchMove, opts);
+            el.addEventListener('touchend', onTouchEnd, opts);
+            el.addEventListener('touchcancel', onTouchCancel, opts);
+            el.addEventListener('contextmenu', onContextMenu, true);
+            el.addEventListener('click', onClickCapture, true);
+            el.addEventListener('selectstart', onSelectStart, true);
+
+            player.on('dispose', () => {
+                clearHoldTimer();
+                if (clickTimer) clearTimeout(clickTimer);
+                if (holdActive) {
+                    holdActive = false;
+                    try {
+                        player.playbackRate(prevRate > 0 ? prevRate : 1);
+                    } catch (e) {}
+                }
+                el.removeEventListener('touchstart', onTouchStart, opts);
+                el.removeEventListener('touchmove', onTouchMove, opts);
+                el.removeEventListener('touchend', onTouchEnd, opts);
+                el.removeEventListener('touchcancel', onTouchCancel, opts);
+                el.removeEventListener('contextmenu', onContextMenu, true);
+                el.removeEventListener('click', onClickCapture, true);
+                el.removeEventListener('selectstart', onSelectStart, true);
+                el.__vjsSuppressTap = false;
+                el.__vjsSuppressClick = false;
+            });
+        };
+
         const setupMobileGestures = (player, notify, videoElementRef) => {
             const { enableDoubleTap, doubleTapSeekSeconds } = C;
             if (!player || !enableDoubleTap) return;
@@ -2936,6 +3137,13 @@ const compareByNumbersThenDate = (a, b) => {
 
             const handleTouch = (e) => {
                 const now = Date.now();
+                const playerEl = e.currentTarget;
+                if (playerEl && playerEl.__vjsSuppressTap) {
+                    // release of a long-press speed gesture: do not toggle play/pause
+                    playerEl.__vjsSuppressTap = false;
+                    lastTouchTime = now;
+                    return;
+                }
 
                 if (touchMoved) {
                     lastTouchTime = now;
@@ -3547,6 +3755,7 @@ const compareByNumbersThenDate = (a, b) => {
                 transferRef.player = player;
                 transferRef.videoEl = videoElement;
 
+                setupLongPressSpeed(player, notify);
                 setupMobileGestures(player, notify, videoElementRef);
                 setupHotkeys(player, notify, playlistNavRef);
 
