@@ -1,7 +1,7 @@
 exports.description = "A simplified & lightweight Video.js player plugin, modified from VenB304/videojs-player.";
 exports.version = 3.9;
 exports.apiRequired = 10.0;
-exports.repo = "Hug3O/Videos-player+";
+exports.repo = "hugo529100/hfs-Videos-player";
 exports.frontend_css = [
     'style.css',
 ];
