@@ -203,8 +203,9 @@
         return '<div class="ibhv-help">' + [
 
             section('Quick Start', [
-                note('Click the video to play or pause. Use the playlist on the right to switch videos.'),
+                note('Click or tap anywhere on the video to play or pause. Use the playlist on the right to switch videos.'),
                 note('Space to play/pause, F for fullscreen, \u2190\uFE0E / \u2192\uFE0E to seek, \u2191\uFE0E / \u2193\uFE0E to move in the playlist.'),
+                note('Touch: long-press the video while it is playing to play at the configured speed (default 2×); release to return to normal.'),
             ]),
 
             divider(),
@@ -224,10 +225,12 @@
             ]),
 
             section('Touch', [
-                row(['Tap center'], 'Play / pause'),
+                row(['Tap video'], 'Play / pause (anywhere on the video)'),
                 row(['Double-tap left'], 'Rewind (default 5s)'),
                 row(['Double-tap right'], 'Fast forward (default 5s)'),
                 row(['Double-tap center'], 'Toggle fullscreen'),
+                row(['Long press video'], 'Play at the configured speed while held (default 2×); release to return to normal (only while playing)'),
+                note('The browser long-press menu is suppressed on the video surface. Keep holding to stay fast; release to return to normal. The long-press speed can be changed in the plugin settings.'),
             ]),
 
             section('Playlist Panel', [
