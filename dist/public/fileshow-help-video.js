@@ -206,6 +206,7 @@
                 note('Click or tap anywhere on the video to play or pause. Use the playlist on the right to switch videos.'),
                 note('Space to play/pause, F for fullscreen, \u2190\uFE0E / \u2192\uFE0E to seek, \u2191\uFE0E / \u2193\uFE0E to move in the playlist.'),
                 note('Touch: long-press the video while it is playing to play at the configured speed (default 2×); release to return to normal.'),
+                note('If the current file was deleted or cannot be decoded, the player automatically skips to the next item.'),
             ]),
 
             divider(),
@@ -250,6 +251,9 @@
                 row(['\u26F6\uFE0E'], 'Fullscreen'),
                 row(['Progress bar'], 'Buffered and played ranges'),
                 row(['Time labels'], 'Current / total, remaining time'),
+                row(['Click countdown'], 'Save the current time as the intro-skip position for this video'),
+                row(['Long-press countdown'], 'Clear the saved intro-skip position'),
+                note('Next time this video opens it jumps to the saved position; the countdown briefly shows SKIP. Records are kept in the video folder\u2019s cache/intro-skip.json.'),
                 note('Volume controls are intentionally hidden; audio starts at full volume.'),
             ]),
 
@@ -363,7 +367,7 @@
     position: absolute; top: 8px; right: 8px;
     width: 32px; height: 32px; padding: 0; margin: 0;
     display: flex; align-items: center; justify-content: center;
-    border: 1px solid currentColor; border-radius: 50%;
+    border: none; border-radius: 50%;
     background: transparent; color: inherit; font: inherit;
     font-size: 16px; line-height: 1; cursor: pointer;
     opacity: .72; z-index: 20;

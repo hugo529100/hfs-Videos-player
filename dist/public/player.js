@@ -369,6 +369,24 @@
 
         const playlistSnapshots = new Map();
 
+        // Failure auto-skip must survive playlist-panel remounts (switching
+        // files creates a new dialog), otherwise two broken files can bounce
+        // back and forth forever. Track attempts globally with a time window.
+        const autoSkipFailure = {
+            folder: '',
+            skipped: new Set(),
+            at: 0,
+            lastSkipName: '',
+            lastSkipAt: 0,
+        };
+        const resetAutoSkipFailure = () => {
+            autoSkipFailure.folder = '';
+            autoSkipFailure.skipped.clear();
+            autoSkipFailure.at = 0;
+            autoSkipFailure.lastSkipName = '';
+            autoSkipFailure.lastSkipAt = 0;
+        };
+
         const fileListCache = new Map();
         const fileListInFlight = new Map();
         const FILE_LIST_TTL = 3000;
@@ -1917,7 +1935,7 @@ const compareByNumbersThenDate = (a, b) => {
             hfsStateWatch = setInterval(check, 800);
         };
 
-        const PlaylistPanel = ({ src, playerRef, open, portrait, onClose, controlsLocked, onToggleControlsLocked, onRegisterNav }) => {
+        const PlaylistPanel = ({ src, playerRef, open, portrait, onClose, controlsLocked, onToggleControlsLocked, onRegisterNav, onRegisterFailure }) => {
             const [items, setItems] = React.useState(() => {
                 const fu = getFolderUri(src);
                 const lock = fu && playlistSnapshots.get(fu);
@@ -2540,6 +2558,9 @@ const compareByNumbersThenDate = (a, b) => {
 
             const switchingRef = React.useRef(false);
 
+            const srcRef = React.useRef(src);
+            srcRef.current = src;
+
             const applyLoopToPlayer = (player, item, forcePlay = false) => {
                 if (!player || player.isDisposed()) return;
                 const fu = getFolderUri(src);
@@ -2569,7 +2590,8 @@ const compareByNumbersThenDate = (a, b) => {
                 setLoopCurrent(next);
             };
 
-            const handleSelect = (item, forcePlay = false) => {
+            const handleSelect = (item, forcePlay = false, fromFailure = false) => {
+                if (!fromFailure) resetAutoSkipFailure();
                 const player = playerRef && playerRef.current;
                 if (!player || player.isDisposed()) return;
 
@@ -2689,6 +2711,115 @@ const compareByNumbersThenDate = (a, b) => {
             };
 
             handleSelectRef.current = handleSelect;
+
+            const advanceAfterFailure = React.useCallback((failedName) => {
+                const guard = autoSkipFailure;
+                const now = Date.now();
+                if (guard.folder !== folderUri || now - guard.at > 30000) {
+                    guard.folder = folderUri;
+                    guard.skipped.clear();
+                    guard.at = now;
+                    guard.lastSkipName = '';
+                    guard.lastSkipAt = 0;
+                }
+                if (failedName && guard.skipped.has(failedName)
+                    && guard.lastSkipName === failedName
+                    && now - guard.lastSkipAt < 1500) {
+                    // Duplicate error from the source that is already being skipped.
+                    return true;
+                }
+                guard.at = now;
+                if (failedName) guard.skipped.add(failedName);
+
+                const pickAndSelect = (list) => {
+                    if (!list.length) return false;
+                    if (guard.skipped.size >= list.length) return false;
+                    const current = getCurrentFilename(playerRef.current, srcRef.current);
+                    let idx = failedName ? list.findIndex(it => it.name === failedName) : -1;
+                    if (idx < 0) idx = list.findIndex(it => it.name === current);
+                    if (idx < 0) return false;
+                    for (let step = 1; step <= list.length; step++) {
+                        const next = list[(idx + step) % list.length];
+                        if (!next || guard.skipped.has(next.name)) continue;
+                        if (handleSelectRef.current) {
+                            guard.lastSkipName = failedName;
+                            guard.lastSkipAt = now;
+                            handleSelectRef.current(next, true, true);
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+
+                let list = sortedItemsRef.current || [];
+                if (!list.length) {
+                    const lock = playlistSnapshots.get(folderUri);
+                    if (lock) list = deriveItemsFromLock(lock);
+                }
+                if (!list.length) {
+                    const cached = folderCache.get(folderUri);
+                    if (cached && cached.length) list = cached;
+                }
+
+                if (!list.length) {
+                    // The panel may not have loaded the folder yet when a broken
+                    // file fails immediately; fetch the list and pick from it.
+                    if (switchingRef.current) {
+                        guard.lastSkipName = failedName;
+                        guard.lastSkipAt = now;
+                        setTimeout(() => {
+                            if (!switchingRef.current) advanceAfterFailure(failedName);
+                        }, 400);
+                    } else {
+                        fetchFolderVideos(folderUri, true).then(fetched => {
+                            if (!fetched || !fetched.length) return;
+                            const sorted = forceNumericSort
+                                ? [...fetched].sort(compareByNumbersThenDate)
+                                : fetched;
+                            pickAndSelect(sorted);
+                        }).catch(() => {});
+                    }
+                    return true;
+                }
+
+                if (switchingRef.current) {
+                    guard.lastSkipName = failedName;
+                    guard.lastSkipAt = now;
+                    setTimeout(() => {
+                        if (!switchingRef.current) advanceAfterFailure(failedName);
+                    }, 400);
+                    return true;
+                }
+
+                return pickAndSelect(list);
+            }, [folderUri, forceNumericSort]);
+
+            React.useEffect(() => {
+                if (!onRegisterFailure) return;
+                onRegisterFailure(advanceAfterFailure);
+                return () => onRegisterFailure(null);
+            }, [onRegisterFailure, advanceAfterFailure]);
+
+            React.useEffect(() => {
+                const player = playerRef && playerRef.current;
+                if (!player || player.isDisposed()) return;
+                let resetTimer = null;
+                const reset = () => {
+                    if (resetTimer) clearTimeout(resetTimer);
+                    resetTimer = setTimeout(() => {
+                        resetTimer = null;
+                        const current = playerRef.current;
+                        if (current && !current.isDisposed() && !current.paused()) {
+                            resetAutoSkipFailure();
+                        }
+                    }, 1500);
+                };
+                player.on('playing', reset);
+                return () => {
+                    if (resetTimer) clearTimeout(resetTimer);
+                    if (player && !player.isDisposed()) player.off('playing', reset);
+                };
+            }, [playerRef]);
 
             React.useEffect(() => {
                 if (!onRegisterNav) return;
@@ -3469,6 +3600,10 @@ const compareByNumbersThenDate = (a, b) => {
             const playlistNavRef = React.useRef(null);
             const hlsRef = React.useRef(null);
             const hlsModeRef = React.useRef(null);
+            const failureAdvanceRef = React.useRef(null);
+            const failureSkipRequestedRef = React.useRef(false);
+            const introSkipAppliedRef = React.useRef('');
+            const introSkipElRef = React.useRef(null);
 
             const [conversionMode, setConversionMode] = React.useState(false);
             const isConvertingRef = React.useRef(false);
@@ -3545,8 +3680,181 @@ const compareByNumbersThenDate = (a, b) => {
                 }
             };
 
+            const registerFailureAdvance = React.useCallback((fn) => {
+                failureAdvanceRef.current = fn;
+            }, []);
+
+            const trySkipFailedSource = (reason = '') => {
+                if (!failureAdvanceRef.current) return false;
+                if (failureSkipRequestedRef.current) return true;
+                let name = '';
+                try {
+                    name = getCurrentFilename(playerRef.current, props.src) || '';
+                } catch (e) {}
+                try {
+                    if (failureAdvanceRef.current(name)) {
+                        failureSkipRequestedRef.current = true;
+                        errorShownRef.current = true;
+                        if (reason) console.log('[VideoJS] Skipping failed video:', reason, name);
+                        return true;
+                    }
+                } catch (e) {
+                    console.warn('[VideoJS] Failed to skip broken video:', e);
+                }
+                return false;
+            };
+
+            const getIntroSkipUri = () => {
+                try {
+                    const player = playerRef.current;
+                    const current = player && !player.isDisposed() ? player.currentSrc() : '';
+                    if (current && !/^(blob:|data:)/i.test(current)) {
+                        try {
+                            return decodeURI(new URL(current, location.href).pathname);
+                        } catch (e) {
+                            return decodeURI(current.split('?')[0]);
+                        }
+                    }
+                } catch (e) {}
+                try {
+                    if (props.entry && props.entry.uri) return props.entry.uri;
+                    return decodeURI((props.src || '').split('?')[0]);
+                } catch (e) {
+                    return props.src || '';
+                }
+            };
+
+            const flashIntroSkip = (el) => {
+                if (!el) return;
+                el.classList.remove('is-intro-skip-flash');
+                void el.offsetWidth;
+                el.classList.add('is-intro-skip-flash');
+                setTimeout(() => el.classList.remove('is-intro-skip-flash'), 1400);
+            };
+
+            const flashIntroSkipCountdown = () => {
+                let el = introSkipElRef.current;
+                if (!el || !el.isConnected) {
+                    const controlBar = playerRef.current && !playerRef.current.isDisposed()
+                        ? playerRef.current.getChild('controlBar')
+                        : null;
+                    const remaining = controlBar && controlBar.getChild('remainingTimeDisplay');
+                    el = remaining && remaining.el();
+                    if (el) introSkipElRef.current = el;
+                }
+                if (!el) return;
+                el.classList.remove('is-intro-skip-label');
+                void el.offsetWidth;
+                el.classList.add('is-intro-skip-label');
+                if (el.__vjsIntroSkipLabelTimer) clearTimeout(el.__vjsIntroSkipLabelTimer);
+                el.__vjsIntroSkipLabelTimer = setTimeout(() => {
+                    el.classList.remove('is-intro-skip-label');
+                    el.__vjsIntroSkipLabelTimer = null;
+                }, 1900);
+            };
+
+            const saveIntroSkip = async (el) => {
+                const player = playerRef.current;
+                if (!player || player.isDisposed()) return;
+                const time = player.currentTime();
+                if (!isFinite(time) || time < 0.5) {
+                    notify(player, 'Play a little first, then save the intro skip', 'info', 1500);
+                    return;
+                }
+                const uri = getIntroSkipUri();
+                if (!uri || !HFS.customRestCall) return;
+                try {
+                    await HFS.customRestCall('introSkipSet', { uri, time });
+                    flashIntroSkip(el);
+                } catch (e) {
+                    console.warn('[VideoJS] Failed to save intro skip:', e);
+                    const detail = e && e.message ? `: ${e.message}` : '';
+                    notify(player, `Could not save intro skip${detail}`, 'error', 3000);
+                }
+            };
+
+            const clearIntroSkip = async (el) => {
+                const player = playerRef.current;
+                const uri = getIntroSkipUri();
+                if (!uri || !HFS.customRestCall) return;
+                try {
+                    const res = await HFS.customRestCall('introSkipDelete', { uri });
+                    if (res && res.removed) {
+                        notify(player, 'Intro skip cleared', 'info', 1200);
+                    }
+                } catch (e) {
+                    console.warn('[VideoJS] Failed to clear intro skip:', e);
+                    const detail = e && e.message ? `: ${e.message}` : '';
+                    notify(player, `Could not clear intro skip${detail}`, 'error', 3000);
+                }
+            };
+
+            const attachIntroSkipControl = (player) => {
+                if (!player || player.isDisposed()) return;
+                const controlBar = player.getChild('controlBar');
+                const remaining = controlBar && controlBar.getChild('remainingTimeDisplay');
+                const el = remaining && remaining.el();
+                if (!el || el.dataset.introSkipBound) return;
+                el.dataset.introSkipBound = '1';
+                introSkipElRef.current = el;
+                el.title = 'Click: save intro skip; long-press: clear';
+                el.style.cursor = 'pointer';
+
+                let holdTimer = null;
+                let longPressed = false;
+                const clearTimer = () => {
+                    if (holdTimer) {
+                        clearTimeout(holdTimer);
+                        holdTimer = null;
+                    }
+                };
+                const onDown = (e) => {
+                    if (e.button !== undefined && e.button !== 0) return;
+                    longPressed = false;
+                    clearTimer();
+                    holdTimer = setTimeout(() => {
+                        holdTimer = null;
+                        longPressed = true;
+                        clearIntroSkip(el);
+                    }, 650);
+                };
+                const onUp = () => clearTimer();
+                const onClick = (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (longPressed) {
+                        longPressed = false;
+                        return;
+                    }
+                    saveIntroSkip(el);
+                };
+                const onContextMenu = (e) => e.preventDefault();
+                el.addEventListener('pointerdown', onDown);
+                el.addEventListener('pointerup', onUp);
+                el.addEventListener('pointercancel', onUp);
+                el.addEventListener('pointerleave', onUp);
+                el.addEventListener('click', onClick, true);
+                el.addEventListener('contextmenu', onContextMenu);
+                player.on('dispose', () => {
+                    clearTimer();
+                    if (el.__vjsIntroSkipLabelTimer) {
+                        clearTimeout(el.__vjsIntroSkipLabelTimer);
+                        el.__vjsIntroSkipLabelTimer = null;
+                    }
+                    if (introSkipElRef.current === el) introSkipElRef.current = null;
+                    el.removeEventListener('pointerdown', onDown);
+                    el.removeEventListener('pointerup', onUp);
+                    el.removeEventListener('pointercancel', onUp);
+                    el.removeEventListener('pointerleave', onUp);
+                    el.removeEventListener('click', onClick, true);
+                    el.removeEventListener('contextmenu', onContextMenu);
+                });
+            };
+
+
             const reportBlockedMkv = (player, verdict) => {
                 if (!player || player.isDisposed()) return;
+                if (trySkipFailedSource('unsupported-codec')) return;
                 if (errorShownRef.current) return;
                 errorShownRef.current = true;
                 const codec = verdict && verdict.codec ? ` (${verdict.codec})` : '';
@@ -3609,6 +3917,7 @@ const compareByNumbersThenDate = (a, b) => {
                             if (data.fatal) {
                                 try { hls.destroy(); } catch (e) {}
                                 hlsRef.current = null;
+                                if (trySkipFailedSource('hls-failed')) return;
                                 if (!errorShownRef.current) {
                                     notify(player, 'Video conversion failed', 'error', 0);
                                     errorShownRef.current = true;
@@ -3622,6 +3931,7 @@ const compareByNumbersThenDate = (a, b) => {
                         if (p && p.catch) p.catch(() => {});
                     } catch (err) {
                         console.warn('[VideoJS] HLS setup failed:', err);
+                        if (trySkipFailedSource('hls-setup-failed')) return;
                         if (!errorShownRef.current) {
                             notify(player, 'Video conversion failed', 'error', 0);
                             errorShownRef.current = true;
@@ -3655,6 +3965,8 @@ const compareByNumbersThenDate = (a, b) => {
                     playViaHls(player, props.src);
                     return;
                 }
+
+                if (trySkipFailedSource('playback-error')) return;
 
                 let displayMessage = message;
                 if (message && message.includes("The media could not be loaded")) {
@@ -3880,6 +4192,7 @@ const compareByNumbersThenDate = (a, b) => {
                     };
 
                     insertToggleButton();
+                    attachIntroSkipControl(player);
                 });
 
                 if (C.enableScrollSeek) {
@@ -4102,9 +4415,48 @@ const compareByNumbersThenDate = (a, b) => {
                 };
             }, []);
 
+            // Apply the saved intro-skip position once per opened video.
+            React.useEffect(() => {
+                if (!props.src || !HFS.customRestCall) return;
+                const uri = getIntroSkipUri();
+                if (!uri) return;
+                const key = `${uri}|${props.src}`;
+                if (introSkipAppliedRef.current === key) return;
+                const player = playerRef.current;
+                if (!player || player.isDisposed()) return;
+                let cancelled = false;
+
+                const apply = async () => {
+                    try {
+                        const res = await HFS.customRestCall('introSkipGet', { uri });
+                        if (cancelled || !res || typeof res.time !== 'number' || !isFinite(res.time) || res.time < 1) return;
+                        const p = playerRef.current;
+                        if (!p || p.isDisposed()) return;
+                        const run = () => {
+                            if (cancelled) return;
+                            const duration = p.duration();
+                            if (!isFinite(duration) || duration <= 0) return;
+                            const target = Math.min(res.time, duration - 2);
+                            if (target <= 1) return;
+                            if (p.currentTime() < target - 1) {
+                                p.currentTime(target);
+                                hasResumedRef.current = true;
+                                introSkipAppliedRef.current = key;
+                                flashIntroSkipCountdown();
+                            }
+                        };
+                        if (p.readyState() >= 1) run();
+                        else p.one('loadedmetadata', run);
+                    } catch (e) {}
+                };
+                apply();
+                return () => { cancelled = true; };
+            }, [props.src]);
+
             const prevSrcRef = React.useRef(props.src);
             React.useEffect(() => {
                 if (prevSrcRef.current && prevSrcRef.current !== props.src) {
+                    failureSkipRequestedRef.current = false;
                     console.log('[VideoJS] Braking old source:', prevSrcRef.current, '->', props.src);
                     transferRef.player = playerRef.current;
                     transferRef.videoEl = videoElementRef.current;
@@ -4367,6 +4719,7 @@ const compareByNumbersThenDate = (a, b) => {
                     controlsLocked: controlsLocked,
                     onToggleControlsLocked: toggleControlsLocked,
                     onRegisterNav: (nav) => { playlistNavRef.current = nav; },
+                    onRegisterFailure: registerFailureAdvance,
                 }),
             ]);
         });

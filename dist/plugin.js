@@ -1,6 +1,6 @@
 exports.description = "A simplified & lightweight Video.js player plugin, modified from VenB304/videojs-player.";
-exports.version = 3.9;
-exports.apiRequired = 10.0;
+exports.version = 4.0;
+exports.apiRequired = 12.92; // customRest (intro-skip cache API)
 exports.repo = "hugo529100/hfs-Videos-player";
 exports.frontend_css = [
     'style.css',
@@ -239,6 +239,83 @@ exports.config = {
 exports.init = api => {
     const running = new Map(); // key=process, value=username
     const { spawn } = api.require('child_process');
+    const fs = api.require('fs');
+    const fsp = fs.promises;
+    const path = api.require('path');
+    const { urlToNode } = api.require('./vfs');
+
+    // Per-directory intro-skip cache: <video dir>/cache/intro-skip.json
+    const INTRO_CACHE_DIR = 'cache';
+    const INTRO_CACHE_FILE = 'intro-skip.json';
+
+    const resolveIntroTarget = async (uri, ctx) => {
+        if (!uri || typeof uri !== 'string') throw new Error('missing uri');
+        const node = await urlToNode(uri, ctx);
+        if (!node || !node.source) throw new Error('video not found');
+        const stat = await fsp.stat(node.source).catch(() => null);
+        if (!stat || !stat.isFile()) throw new Error('video not found');
+        return {
+            source: node.source,
+            dir: path.dirname(node.source),
+            name: path.basename(node.source),
+        };
+    };
+
+    const introCachePath = (dir) => path.join(dir, INTRO_CACHE_DIR, INTRO_CACHE_FILE);
+
+    const loadIntroStore = async (file) => {
+        let raw;
+        try { raw = await fsp.readFile(file, 'utf8'); } catch (e) { return { version: 1, skips: {} }; }
+        try {
+            const data = JSON.parse(raw);
+            const source = data && data.skips && typeof data.skips === 'object' ? data.skips : {};
+            const skips = {};
+            for (const [name, value] of Object.entries(source)) {
+                if (typeof name !== 'string' || !name || path.basename(name) !== name) continue;
+                const time = Number(value);
+                if (isFinite(time) && time >= 0) skips[name] = time;
+            }
+            return { version: 1, skips };
+        } catch (e) {
+            return { version: 1, skips: {} };
+        }
+    };
+
+    const saveIntroStore = async (file, store) => {
+        await fsp.mkdir(path.dirname(file), { recursive: true });
+        const tmp = file + '.tmp-' + process.pid + '-' + Date.now();
+        await fsp.writeFile(tmp, JSON.stringify(store, null, 2) + '\n', 'utf8');
+        await fsp.rename(tmp, file);
+    };
+
+    const pruneIntroStore = async (dir, store) => {
+        let changed = false;
+        for (const name of Object.keys(store.skips)) {
+            const stat = await fsp.stat(path.join(dir, name)).catch(() => null);
+            if (!stat || !stat.isFile()) {
+                delete store.skips[name];
+                changed = true;
+            }
+        }
+        return changed;
+    };
+
+    // Drop the cached intro-skip record as soon as its video is deleted.
+    const unsubscribeDeleting = api.events && api.events.on
+        ? api.events.on('deleting', async ({ node }) => {
+            const source = node && node.source;
+            if (!source || (node && node.isFolder)) return;
+            const file = introCachePath(path.dirname(source));
+            const name = path.basename(source);
+            try {
+                const store = await loadIntroStore(file);
+                if (Object.prototype.hasOwnProperty.call(store.skips, name)) {
+                    delete store.skips[name];
+                    await saveIntroStore(file, store);
+                }
+            } catch (e) {}
+        })
+        : null;
 
     // HLS server module (copied from unsupported-videos). Required for ?ffmpeg=hls.
     let serveHls = null;
@@ -273,11 +350,44 @@ exports.init = api => {
 
     return {
         unload() {
+            if (typeof unsubscribeDeleting === 'function') unsubscribeDeleting();
             process.off('exit', onExit);
             process.off('SIGINT', onExit);
             process.off('SIGTERM', onExit);
             for (const proc of running.keys())
                 terminate(proc);
+        },
+        customRest: {
+            async introSkipGet({ uri }, ctx) {
+                const target = await resolveIntroTarget(uri, ctx);
+                const file = introCachePath(target.dir);
+                const store = await loadIntroStore(file);
+                const changed = await pruneIntroStore(target.dir, store);
+                if (changed) await saveIntroStore(file, store).catch(() => {});
+                const time = store.skips[target.name];
+                return { time: isFinite(time) ? time : null };
+            },
+            async introSkipSet({ uri, time }, ctx) {
+                const target = await resolveIntroTarget(uri, ctx);
+                const value = Number(time);
+                if (!isFinite(value) || value < 0) throw new Error('invalid time');
+                const file = introCachePath(target.dir);
+                const store = await loadIntroStore(file);
+                await pruneIntroStore(target.dir, store);
+                store.skips[target.name] = Math.round(value * 10) / 10;
+                await saveIntroStore(file, store);
+                return { ok: true, time: store.skips[target.name] };
+            },
+            async introSkipDelete({ uri }, ctx) {
+                const target = await resolveIntroTarget(uri, ctx);
+                const file = introCachePath(target.dir);
+                const store = await loadIntroStore(file);
+                await pruneIntroStore(target.dir, store);
+                const removed = Object.prototype.hasOwnProperty.call(store.skips, target.name);
+                delete store.skips[target.name];
+                await saveIntroStore(file, store).catch(() => {});
+                return { ok: true, removed };
+            },
         },
         middleware: async ctx => {
             return async () => { // wait for fileSource to be available

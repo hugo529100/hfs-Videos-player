@@ -1868,6 +1868,75 @@ body.vjs-playlist-resizing {
   animation: vjs-playlist-title-breathe 1.4s ease-in-out infinite;
 }
 
+/* --- Intro skip: click the remaining-time countdown to remember a position --- */
+.video-js .vjs-remaining-time[data-intro-skip-bound] {
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.video-js .vjs-remaining-time.is-intro-skip-flash {
+  animation: vjs-intro-skip-flash 0.65s ease-in-out 2;
+}
+
+@keyframes vjs-intro-skip-flash {
+  0%, 100% {
+    background: transparent;
+    color: inherit;
+  }
+  50% {
+    background: var(--intro-skip-bg);
+    color: var(--intro-skip-fg);
+    border-radius: 3px;
+  }
+}
+
+/* When a saved intro skip is applied, show SKIP in the countdown slot briefly. */
+.video-js .vjs-remaining-time {
+  position: relative;
+  /* White mode: swapped page colors — --text background, --bg text. */
+  --intro-skip-bg: var(--text, #111);
+  --intro-skip-fg: var(--bg, #fff);
+}
+
+/* Dark mode keeps the original accent-colored flash. */
+.theme-dark .video-js .vjs-remaining-time,
+.video-js.theme-dark .vjs-remaining-time {
+  --intro-skip-bg: var(--good-contrast, var(--accent, #4a9eff));
+  --intro-skip-fg: var(--bg, #111);
+}
+
+.theme-light .video-js .vjs-remaining-time,
+.video-js.theme-light .vjs-remaining-time {
+  --intro-skip-bg: var(--text, #111);
+  --intro-skip-fg: var(--bg, #fff);
+}
+
+.video-js .vjs-remaining-time.is-intro-skip-label > * {
+  opacity: 0;
+}
+
+.video-js .vjs-remaining-time.is-intro-skip-label::after {
+  content: "SKIP";
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--intro-skip-bg);
+  color: var(--intro-skip-fg);
+  border-radius: 3px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  pointer-events: none;
+  animation: vjs-intro-skip-label 0.9s ease-in-out 2;
+}
+
+@keyframes vjs-intro-skip-label {
+  0%, 100% { opacity: 0; }
+  20%, 80% { opacity: 1; }
+}
+
 @keyframes vjs-playlist-title-breathe {
   0%,
   100% {
