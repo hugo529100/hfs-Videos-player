@@ -56,10 +56,17 @@
             longPressSpeedRate: Math.min(4, Math.max(1.25, parseFloat(rawConfig.longPressSpeedRate) || 2)),
             errorStyle: rawConfig.errorStyle || 'overlay',
             inactivityTimeout: parseInt(rawConfig.inactivityTimeout) || 2000,
-            enable_ffmpeg_transcoding: rawConfig.enable_ffmpeg_transcoding ?? false,
+            transcoding_mode: (() => {
+                const mode = rawConfig.transcoding_mode;
+                if (mode === 'builtin' || mode === 'unsupported' || mode === 'off') return mode;
+                return rawConfig.enable_ffmpeg_transcoding ? 'builtin' : 'unsupported';
+            })(),
+            enable_ffmpeg_transcoding: false,
             enable_transcoding_seeking: rawConfig.enable_transcoding_seeking ?? false,
             enableSubtitlePluginIntegration: rawConfig.enableSubtitlePluginIntegration ?? true,
         };
+        C.enable_ffmpeg_transcoding = C.transcoding_mode === 'builtin';
+        C.enable_transcoding_seeking = C.transcoding_mode === 'builtin' && !!C.enable_transcoding_seeking;
 
         const BRAKE_SEEK_THRESHOLD = 30;
         const VIDEO_EXTS = ['.mp4', '.webm', '.ogv', '.mov'];
@@ -563,7 +570,7 @@
 
         // Preload it only when transcoding is enabled; otherwise hls.js is never
         // used (there is no direct m3u8 playback path in this plugin).
-        if (C.enable_ffmpeg_transcoding) {
+        if (C.transcoding_mode !== 'off') {
             loadHlsLib().catch(() => {});
         }
 
@@ -4207,13 +4214,24 @@ const compareByNumbersThenDate = (a, b) => {
 
             const reportBlockedMkv = (player, verdict) => {
                 if (!player || player.isDisposed()) return;
+                const codec = verdict && verdict.codec ? ` (${verdict.codec})` : '';
+                // In unsupported-videos mode, try its decoder before the
+                // failure auto-skip can jump to the next file.
+                if (C.transcoding_mode === 'unsupported' && hlsModeRef.current === null) {
+                    errorShownRef.current = false;
+                    notify(player, "Unsupported MKV. Converting via unsupported-videos...", 'info', 2500);
+                    playViaHls(player, props.src);
+                    return;
+                }
                 if (trySkipFailedSource('unsupported-codec')) return;
                 if (errorShownRef.current) return;
                 errorShownRef.current = true;
-                const codec = verdict && verdict.codec ? ` (${verdict.codec})` : '';
+                const hint = C.transcoding_mode === 'off'
+                    ? 'Special-format decoding is disabled in the plugin settings.'
+                    : 'Select "Built-in FFmpeg Server Transcoding" to play it.';
                 notify(
                     player,
-                    `This MKV cannot be played natively${codec}. Enable "FFmpeg Server Transcoding" to play it.`,
+                    `This MKV cannot be played natively${codec}. ${hint}`,
                     'error',
                     0
                 );
@@ -4315,6 +4333,14 @@ const compareByNumbersThenDate = (a, b) => {
                 if (C.enable_ffmpeg_transcoding && isConvertingRef.current && props.src && hlsModeRef.current === null) {
                     console.log("[VideoJS] fMP4 failed. Falling back to HLS...");
                     notify(player, "Conversion failed. Trying HLS...", "info", 3000);
+                    playViaHls(player, props.src);
+                    return;
+                }
+
+                // Delegate special-format decoding to rejetto's unsupported-videos
+                // plugin through its ?ffmpeg=hls endpoint.
+                if (C.transcoding_mode === 'unsupported' && props.src && hlsModeRef.current === null) {
+                    notify(player, "Unsupported format. Converting via unsupported-videos...", "info", 2500);
                     playViaHls(player, props.src);
                     return;
                 }
@@ -4715,7 +4741,7 @@ const compareByNumbersThenDate = (a, b) => {
                         // With transcoding off there is no recovery path; clearing
                         // the error repeatedly can make an unsupported file retry
                         // forever and freeze the page. Handle it once.
-                        if (!C.enable_ffmpeg_transcoding && errorShownRef.current) return;
+                        if (C.transcoding_mode === 'off' && errorShownRef.current) return;
                         player.error(null);
                         handlePlaybackError(player, code === 3
                             ? "Decode error. Attempting conversion..."
@@ -5079,7 +5105,7 @@ const compareByNumbersThenDate = (a, b) => {
             ]);
         });
 
-        HFS.onEvent('fileShow', (params) => {
+        const onVideoFileShow = (params) => {
             const { entry } = params;
             const ext = entry.n.substring(entry.n.lastIndexOf('.')).toLowerCase();
             const isVideo = VIDEO_EXTS.includes(ext) || (C.enableHLS && (ext === '.m3u8' || ext === '.mkv'));
@@ -5090,7 +5116,13 @@ const compareByNumbersThenDate = (a, b) => {
             if (C.enableSubtitlePluginIntegration && HFS.markVideoComponent) ComponentToUse = HFS.markVideoComponent(ComponentToUse);
 
             params.Component = (props) => h(ComponentToUse, { ...props, key: props.src, entry: entry });
-        });
+            // Return a truthy value: HFS uses the last truthy fileShow handler
+            // result, so another plugin (unsupported-videos) may still mutate
+            // params.Component afterwards without replacing our player.
+            return params.Component;
+        };
+
+        HFS.onEvent('fileShow', onVideoFileShow);
 
         if (typeof window !== 'undefined' && !window.VideoJsPlayer) {
             window.VideoJsPlayer = VideoJsPlayer;

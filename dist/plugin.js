@@ -1,5 +1,5 @@
-exports.description = "A simplified & lightweight Video.js player plugin, modified from VenB304/videojs-player.";
-exports.version = 5.1;
+exports.description = "A lightweight Video.js player for HFS with stable playlist navigation, per-video intro-skip memory, built-in FFmpeg or unsupported-videos decoding, subtitle integration, resume playback, keyboard shortcuts and mobile gestures.";
+exports.version = 5.3;
 exports.apiRequired = 12.92; // customRest (intro-skip cache API)
 exports.repo = "hugo529100/hfs-Videos-player";
 exports.frontend_css = [
@@ -103,16 +103,21 @@ exports.config = {
         helperText: "Detects the 'hfs-subtitles' plugin to provide advanced subtitle selection. Requires that plugin to be installed separately.",
         frontend: true
     },
-    enable_ffmpeg_transcoding: {
+    transcoding_mode: {
         showIf: x => x.config_tab === 'advanced',
-        type: 'boolean',
-        defaultValue: false,
-        label: "Enable FFmpeg Server Transcoding",
-        helperText: "Allows playing unsupported files (HEVC, AVI, etc.) by converting them on the server. Requires FFmpeg installed.",
+        type: 'select',
+        defaultValue: 'unsupported',
+        options: {
+            '1. Built-in FFmpeg Server Transcoding': 'builtin',
+            '2. Unsupported-videos Plugin (rejetto)': 'unsupported',
+            '3. Disable Special-Format Decoding (also unsupported-videos)': 'off'
+        },
+        label: "Special Format Decoding",
+        helperText: "Built-in uses this plugin's FFmpeg. Unsupported-videos delegates decoding to rejetto's plugin. Disable turns off special-format decoding and does not call unsupported-videos.",
         frontend: true
     },
     enable_transcoding_seeking: {
-        showIf: x => x.config_tab === 'advanced' && x.enable_ffmpeg_transcoding,
+        showIf: x => x.config_tab === 'advanced' && x.transcoding_mode === 'builtin',
         type: 'boolean',
         defaultValue: false,
         label: "Allow Seeking in Transcoded Videos (Experimental)",
@@ -120,7 +125,7 @@ exports.config = {
         frontend: true
     },
     ffmpeg_hardware_accel: {
-        showIf: x => x.config_tab === 'advanced' && x.enable_ffmpeg_transcoding,
+        showIf: x => x.config_tab === 'advanced' && x.transcoding_mode === 'builtin',
         type: 'select',
         defaultValue: 'cpu',
         options: {
@@ -138,7 +143,7 @@ exports.config = {
         frontend: true
     },
     preset_cpu: {
-        showIf: x => x.config_tab === 'advanced' && x.enable_ffmpeg_transcoding && x.ffmpeg_hardware_accel === 'cpu',
+        showIf: x => x.config_tab === 'advanced' && x.transcoding_mode === 'builtin' && x.ffmpeg_hardware_accel === 'cpu',
         type: 'select', defaultValue: 'medium',
         options: { 'Ultrafast': 'ultrafast', 'Superfast': 'superfast', 'Veryfast': 'veryfast', 'Faster': 'faster', 'Fast': 'fast', 'Medium (Default)': 'medium', 'Slow': 'slow', 'Slower': 'slower', 'Veryslow': 'veryslow' },
         label: "x264 Preset",
@@ -146,7 +151,7 @@ exports.config = {
         frontend: true
     },
     preset_intel_qsv: {
-        showIf: x => x.config_tab === 'advanced' && x.enable_ffmpeg_transcoding && x.ffmpeg_hardware_accel === 'intel_qsv',
+        showIf: x => x.config_tab === 'advanced' && x.transcoding_mode === 'builtin' && x.ffmpeg_hardware_accel === 'intel_qsv',
         type: 'select', defaultValue: 'balanced',
         options: { 'Very Fast': 'veryfast', 'Faster': 'faster', 'Balanced (Default)': 'balanced', 'Better': 'better', 'Best': 'best' },
         label: "QSV Preset",
@@ -154,7 +159,7 @@ exports.config = {
         frontend: true
     },
     preset_nvidia_nvenc: {
-        showIf: x => x.config_tab === 'advanced' && x.enable_ffmpeg_transcoding && x.ffmpeg_hardware_accel === 'nvidia_nvenc',
+        showIf: x => x.config_tab === 'advanced' && x.transcoding_mode === 'builtin' && x.ffmpeg_hardware_accel === 'nvidia_nvenc',
         type: 'select', defaultValue: 'balanced',
         options: { 'Fastest (p1)': 'fastest', 'Fast (p3)': 'fast', 'Balanced (p5)': 'balanced', 'Quality (p6)': 'quality', 'Best Quality (p7)': 'best_quality' },
         label: "NVENC Preset",
@@ -162,7 +167,7 @@ exports.config = {
         frontend: true
     },
     preset_amd_amf: {
-        showIf: x => x.config_tab === 'advanced' && x.enable_ffmpeg_transcoding && x.ffmpeg_hardware_accel === 'amd_amf',
+        showIf: x => x.config_tab === 'advanced' && x.transcoding_mode === 'builtin' && x.ffmpeg_hardware_accel === 'amd_amf',
         type: 'select', defaultValue: 'balanced',
         options: { 'Speed': 'speed', 'Balanced': 'balanced', 'Quality': 'quality' },
         label: "AMF Preset",
@@ -170,7 +175,7 @@ exports.config = {
         frontend: true
     },
     preset_apple_vt: {
-        showIf: x => x.config_tab === 'advanced' && x.enable_ffmpeg_transcoding && x.ffmpeg_hardware_accel === 'apple_vt',
+        showIf: x => x.config_tab === 'advanced' && x.transcoding_mode === 'builtin' && x.ffmpeg_hardware_accel === 'apple_vt',
         type: 'select', defaultValue: 'balanced',
         options: { 'Low Latency': 'low-latency', 'Balanced': 'balanced', 'Quality': 'quality' },
         label: "VideoToolbox Preset",
@@ -178,7 +183,7 @@ exports.config = {
         frontend: true
     },
     preset_vaapi: {
-        showIf: x => x.config_tab === 'advanced' && x.enable_ffmpeg_transcoding && x.ffmpeg_hardware_accel === 'vaapi',
+        showIf: x => x.config_tab === 'advanced' && x.transcoding_mode === 'builtin' && x.ffmpeg_hardware_accel === 'vaapi',
         type: 'select', defaultValue: 'balanced',
         options: { 'Fast': 'fast', 'Balanced': 'balanced', 'Quality': 'quality' },
         label: "VAAPI Preset",
@@ -186,47 +191,48 @@ exports.config = {
         frontend: true
     },
     ffmpeg_path: {
-        showIf: x => x.config_tab === 'advanced' && x.enable_ffmpeg_transcoding,
+        showIf: x => x.config_tab === 'advanced' && x.transcoding_mode === 'builtin',
         type: 'real_path',
         fileMask: 'ffmpeg*',
         label: "FFmpeg Executable Path",
         helperText: "Path to the ffmpeg.exe or binary. Leave empty if added to system PATH."
     },
     ffmpeg_parameters: {
-        showIf: x => x.config_tab === 'advanced' && x.enable_ffmpeg_transcoding && x.ffmpeg_hardware_accel === 'custom',
+        showIf: x => x.config_tab === 'advanced' && x.transcoding_mode === 'builtin' && x.ffmpeg_hardware_accel === 'custom',
         defaultValue: '',
         label: "Custom FFmpeg Flags",
         helperText: "Enter custom parameters (e.g. -c:v libx265 -crf 23). These are appended to the command. Only visible in 'Custom' mode."
     },
     transcoding_concurrency: {
-        showIf: x => x.config_tab === 'advanced' && x.enable_ffmpeg_transcoding,
+        showIf: x => x.config_tab === 'advanced' && x.transcoding_mode === 'builtin',
         type: 'number', defaultValue: 3, min: 1, max: 50,
         label: "Max Global Concurrent Streams",
         helperText: "Prevents server overload. Maximum number of conversions happening at once.",
         frontend: true
     },
     transcoding_allow_anonymous: {
-        showIf: x => x.config_tab === 'advanced' && x.enable_ffmpeg_transcoding,
+        showIf: x => x.config_tab === 'advanced' && x.transcoding_mode === 'builtin',
         type: 'boolean', defaultValue: true,
         label: "Allow Guest Transcoding",
         helperText: "If unchecked, guests must log in to play unsupported videos that require transcoding.",
         frontend: true
     },
     transcoding_rate_limit_per_user: {
-        showIf: x => x.config_tab === 'advanced' && x.enable_ffmpeg_transcoding && !x.transcoding_allow_anonymous,
+        showIf: x => x.config_tab === 'advanced' && x.transcoding_mode === 'builtin' && !x.transcoding_allow_anonymous,
         type: 'number', defaultValue: 1, min: 1, max: 10,
         label: "Max Streams Per User",
         helperText: "Limit how many videos a single user can convert at once.",
         frontend: true
     },
     transcoding_allowed_users: {
-        showIf: x => x.config_tab === 'advanced' && x.enable_ffmpeg_transcoding && !x.transcoding_allow_anonymous,
-        type: 'username', multiple: true,
-        label: "Whitelisted Users (Access List)",
-        helperText: "Only these users can trigger transcoding. Leave empty to allow all logged-in users.",
+        showIf: x => x.config_tab === 'advanced' && x.transcoding_mode === 'builtin' && !x.transcoding_allow_anonymous,
+        type: 'string',
+        defaultValue: '',
+        label: "Whitelisted Users (comma-separated)",
+        helperText: "Comma-separated usernames allowed to trigger transcoding. Leave empty to allow all logged-in users.",
         frontend: true
     },
-        debug_mode: {
+    debug_mode: {
         showIf: x => x.config_tab === 'advanced',
         type: 'boolean',
         defaultValue: false,
@@ -247,6 +253,14 @@ exports.init = api => {
     // Per-directory intro-skip cache: <video dir>/cache/intro-skip.json
     const INTRO_CACHE_DIR = 'cache';
     const INTRO_CACHE_FILE = 'intro-skip.json';
+
+    const getTranscodingMode = () => {
+        const mode = api.getConfig('transcoding_mode');
+        if (mode === 'builtin' || mode === 'unsupported' || mode === 'off') return mode;
+        // Backward compatibility with the old boolean flag; otherwise default
+        // to the unsupported-videos integration.
+        return api.getConfig('enable_ffmpeg_transcoding') ? 'builtin' : 'unsupported';
+    };
 
     const resolveIntroTarget = async (uri, ctx) => {
         if (!uri || typeof uri !== 'string') throw new Error('missing uri');
@@ -406,8 +420,16 @@ exports.init = api => {
                 const src = ctx.state.fileSource;
                 if (!src) return;
 
-                // ONLY INTERCEPT for FFMPEG TRANSCODING
-                const transcodingEnabled = api.getConfig('enable_ffmpeg_transcoding');
+                const mode = getTranscodingMode();
+                if (mode === 'off') {
+                    // Do not let a stray ?ffmpeg request reach a decoder when
+                    // special-format decoding is disabled.
+                    if (new URLSearchParams(ctx.querystring).has('ffmpeg')) ctx.status = 403;
+                    return;
+                }
+                // ONLY INTERCEPT for the built-in FFmpeg transcoder. In
+                // unsupported-videos mode its own middleware handles ?ffmpeg.
+                const transcodingEnabled = mode === 'builtin';
                 if (!transcodingEnabled) return;
 
                 const qsObj = new URLSearchParams(ctx.querystring);
@@ -419,8 +441,11 @@ exports.init = api => {
                 const allowAnonymous = api.getConfig('transcoding_allow_anonymous');
                 if (!allowAnonymous) {
                     if (!username) return ctx.status = 401;
-                    const allowedUsers = api.getConfig('transcoding_allowed_users');
-                    if (allowedUsers && allowedUsers.length > 0 && !api.ctxBelongsTo(ctx, allowedUsers)) {
+                    const rawAllowed = api.getConfig('transcoding_allowed_users');
+                    const allowedUsers = Array.isArray(rawAllowed)
+                        ? rawAllowed
+                        : String(rawAllowed || '').split(',').map(s => s.trim()).filter(Boolean);
+                    if (allowedUsers.length > 0 && !api.ctxBelongsTo(ctx, allowedUsers)) {
                         return ctx.status = 403;
                     }
                 }
