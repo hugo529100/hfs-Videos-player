@@ -1,5 +1,5 @@
 exports.description = "A simplified & lightweight Video.js player plugin, modified from VenB304/videojs-player.";
-exports.version = 4.0;
+exports.version = 5.1;
 exports.apiRequired = 12.92; // customRest (intro-skip cache API)
 exports.repo = "hugo529100/hfs-Videos-player";
 exports.frontend_css = [
@@ -377,6 +377,18 @@ exports.init = api => {
                 store.skips[target.name] = Math.round(value * 10) / 10;
                 await saveIntroStore(file, store);
                 return { ok: true, time: store.skips[target.name] };
+            },
+            async introSkipList({ uri }, ctx) {
+                if (!uri || typeof uri !== 'string') throw new Error('missing folder');
+                const node = await urlToNode(uri, ctx);
+                if (!node || !node.source) throw new Error('folder not found');
+                const stat = await fsp.stat(node.source).catch(() => null);
+                if (!stat || !stat.isDirectory()) throw new Error('folder not found');
+                const file = introCachePath(node.source);
+                const store = await loadIntroStore(file);
+                const changed = await pruneIntroStore(node.source, store);
+                if (changed) await saveIntroStore(file, store).catch(() => {});
+                return { skips: (store.skips && typeof store.skips === 'object') ? store.skips : {} };
             },
             async introSkipDelete({ uri }, ctx) {
                 const target = await resolveIntroTarget(uri, ctx);

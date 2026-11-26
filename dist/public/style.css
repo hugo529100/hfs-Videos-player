@@ -1723,6 +1723,10 @@ body.vjs-playlist-resizing {
   color: var(--good-contrast);
 }
 
+.vjs-playlist-item-icon.has-intro-skip {
+  width: 1.6em;
+}
+
 .vjs-playlist-item-name {
   flex: 1 1 auto;
   display: flex;
@@ -1875,23 +1879,7 @@ body.vjs-playlist-resizing {
   user-select: none;
 }
 
-.video-js .vjs-remaining-time.is-intro-skip-flash {
-  animation: vjs-intro-skip-flash 0.65s ease-in-out 2;
-}
-
-@keyframes vjs-intro-skip-flash {
-  0%, 100% {
-    background: transparent;
-    color: inherit;
-  }
-  50% {
-    background: var(--intro-skip-bg);
-    color: var(--intro-skip-fg);
-    border-radius: 3px;
-  }
-}
-
-/* When a saved intro skip is applied, show SKIP in the countdown slot briefly. */
+/* When an intro skip is marked or applied, show SKIP in the countdown slot briefly. */
 .video-js .vjs-remaining-time {
   position: relative;
   /* White mode: swapped page colors — --text background, --bg text. */
@@ -1929,7 +1917,7 @@ body.vjs-playlist-resizing {
   font-weight: 600;
   letter-spacing: 0.04em;
   pointer-events: none;
-  animation: vjs-intro-skip-label 0.9s ease-in-out 2;
+  animation: vjs-intro-skip-label 0.35s ease-in-out 2 !important;
 }
 
 @keyframes vjs-intro-skip-label {

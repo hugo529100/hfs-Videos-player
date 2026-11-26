@@ -222,7 +222,7 @@
                 row(['Click video'], 'Play / pause'),
                 row(['Double-click video'], 'Toggle fullscreen'),
                 row(['Mouse wheel'], 'Seek by the configured step (when enabled)'),
-                row(['Progress bar'], 'Click or drag to seek'),
+                row(['Progress bar'], 'Click or drag to seek; large jumps show the destination time in the countdown'),
             ]),
 
             section('Touch', [
@@ -251,8 +251,9 @@
                 row(['\u26F6\uFE0E'], 'Fullscreen'),
                 row(['Progress bar'], 'Buffered and played ranges'),
                 row(['Time labels'], 'Current / total, remaining time'),
-                row(['Click countdown'], 'Save the current time as the intro-skip position for this video'),
+                row(['Click countdown'], 'Save the current time as the intro-skip position; the countdown flashes SKIP'),
                 row(['Long-press countdown'], 'Clear the saved intro-skip position'),
+                note('Videos with a saved intro skip show the playlist icon as \u25B6\uFE0E|.'),
                 note('Next time this video opens it jumps to the saved position; the countdown briefly shows SKIP. Records are kept in the video folder\u2019s cache/intro-skip.json.'),
                 note('Volume controls are intentionally hidden; audio starts at full volume.'),
             ]),

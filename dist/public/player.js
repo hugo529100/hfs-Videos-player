@@ -284,10 +284,22 @@
             }
         };
 
-        const showSeekHint = (player, seconds, hold) => {
-            if (!player || player.isDisposed() || !seconds) return false;
+        const formatClock = (seconds) => {
+            const total = Math.max(0, Math.round(Number(seconds) || 0));
+            const h = Math.floor(total / 3600);
+            const m = Math.floor((total % 3600) / 60);
+            const s = total % 60;
+            if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+            return `${m}:${String(s).padStart(2, '0')}`;
+        };
+
+        const showSeekHint = (player, seconds, hold, absoluteTime) => {
+            const hasAbsolute = Number.isFinite(absoluteTime);
+            if (!player || player.isDisposed() || (!seconds && !hasAbsolute)) return false;
             const now = performance.now();
-            if (seekFastForward.player === player) {
+            if (hasAbsolute) {
+                seekHint.total = 0;
+            } else if (seekFastForward.player === player) {
                 // While a scan runs, show the real distance from where the scan
                 // started (summing per-command steps would overstate a drag).
                 seekHint.total = seekFastForward.target - seekFastForward.startTime;
@@ -296,17 +308,19 @@
                 if (sameSign && now - seekHint.lastAt < 900) seekHint.total += seconds;
                 else seekHint.total = seconds;
             }
-            if (!seekHint.total) {
+            if (!hasAbsolute && !seekHint.total) {
                 clearSeekHint();
                 return true;
             }
             // Ignore single tiny deltas (progress-bar drag emits many); keep
             // accumulating until the change is worth showing.
-            if (Math.abs(seekHint.total) < 0.3) return true;
+            if (!hasAbsolute && Math.abs(seekHint.total) < 0.3) return true;
 
             const absTotal = Math.abs(seekHint.total);
             const shownTotal = absTotal >= 10 ? Math.round(absTotal) : Math.round(absTotal * 10) / 10;
-            const text = (seekHint.total > 0 ? '+' : '\u2212') + shownTotal + 's';
+            const text = hasAbsolute
+                ? formatClock(absoluteTime)
+                : (seekHint.total > 0 ? '+' : '\u2212') + shownTotal + 's';
             const controlBar = player.getChild && player.getChild('controlBar');
             if (!controlBar) return false;
 
@@ -366,8 +380,58 @@
 
         const folderCache = new Map();
         const listScrollCache = new Map();
+        const playlistAutoScrollCache = new Map();
+        const playlistInitialFocusDone = new Set(); // folderUri -> first open already top-focused
 
         const playlistSnapshots = new Map();
+        const playlistRefreshInFlight = new Map();
+
+        const introSkipNamesByFolder = new Map();
+        const introSkipNamesInFlight = new Map();
+
+        const loadIntroSkipNames = (folderUri, force = false) => {
+            if (!folderUri) return Promise.resolve(new Set());
+            const key = normalizeFolderUri(folderUri);
+            if (!force && introSkipNamesByFolder.has(key)) {
+                return Promise.resolve(introSkipNamesByFolder.get(key));
+            }
+            if (introSkipNamesInFlight.has(key)) {
+                return introSkipNamesInFlight.get(key);
+            }
+            const request = HFS.customRestCall('introSkipList', { uri: folderUri })
+                .then(res => {
+                    const set = new Set(Object.keys((res && res.skips) || {}));
+                    introSkipNamesByFolder.set(key, set);
+                    window.dispatchEvent(new CustomEvent('vjs-intro-skip-names', {
+                        detail: { folderUri: key },
+                    }));
+                    return set;
+                })
+                .catch(e => {
+                    console.warn('[VideoJS] introSkipList failed:', e);
+                    return introSkipNamesByFolder.get(key) || new Set();
+                })
+                .finally(() => {
+                    introSkipNamesInFlight.delete(key);
+                });
+            introSkipNamesInFlight.set(key, request);
+            return request;
+        };
+
+        const updateIntroSkipName = (folderUri, name, hasSkip) => {
+            if (!folderUri || !name) return;
+            const key = normalizeFolderUri(folderUri);
+            let set = introSkipNamesByFolder.get(key);
+            if (!set) {
+                set = new Set();
+                introSkipNamesByFolder.set(key, set);
+            }
+            if (hasSkip) set.add(name);
+            else set.delete(name);
+            window.dispatchEvent(new CustomEvent('vjs-intro-skip-names', {
+                detail: { folderUri: key },
+            }));
+        };
 
         // Failure auto-skip must survive playlist-panel remounts (switching
         // files creates a new dialog), otherwise two broken files can bounce
@@ -398,6 +462,47 @@
             if (!s.endsWith('/')) s += '/';
             try { s = decodeURI(s); } catch {}
             return s;
+        };
+
+        const isListCacheFrozen = () =>
+            !!(document.body && document.body.classList && document.body.classList.contains('lc-frozen'));
+
+        const applyFixedOrder = (list) => {
+            if (!Array.isArray(list) || list.length < 2) return list;
+            if (!window.HFS || typeof window.HFS.emit !== 'function') return list;
+            const rank = new Map(list.map((entry, index) => [entry, index]));
+            try {
+                return [...list].sort((a, b) => {
+                    const custom = window.HFS.emit('sortCompare', { a, b }).find(Boolean);
+                    return custom || (rank.get(a) - rank.get(b));
+                });
+            } catch (e) {
+                return list;
+            }
+        };
+
+        // List-cache keeps the complete frozen listing behind lc_all. HFS.state.list
+        // is only the visible page in frozen mode, so using it as a playlist source
+        // truncates the list to the first page.
+        const fetchFrozenFileList = async (folderUri) => {
+            try {
+                if (!window.HFS || typeof window.HFS.customRestCall !== 'function') return null;
+                const meta = await window.HFS.customRestCall('lc_meta', { uri: folderUri });
+                if (!meta || !meta.frozen) return null;
+                const all = await window.HFS.customRestCall('lc_all', { uri: folderUri });
+                if (!all || !Array.isArray(all.entries)) return null;
+                // Prefer the exact visible order from List-cache (native sort plus
+                // Fixed-folder-order comment tags); fall back to applying the HFS
+                // sortCompare overlay to the frozen entries.
+                const ordered = typeof window.__listCacheOrdered === 'function'
+                    ? window.__listCacheOrdered(folderUri)
+                    : null;
+                if (Array.isArray(ordered) && ordered.length)
+                    return ordered;
+                return applyFixedOrder(all.entries);
+            } catch (e) {
+                return null;
+            }
         };
 
         const getNativeFolderList = (folderUri) => {
@@ -650,6 +755,7 @@ html.${PLAYBACK_ROOT_CLASS} * {
             if (fileShowCloseObserver) return;
 
             let hadFileShow = document.querySelectorAll('.file-show').length > 0;
+            let snapshotResetTimer = 0;
             if (hadFileShow) {
                 playbackMemoryGuard.enter();
             }
@@ -659,12 +765,23 @@ html.${PLAYBACK_ROOT_CLASS} * {
 
                 if (hadFileShow !== has) {
                     if (has) {
+                        if (snapshotResetTimer) {
+                            clearTimeout(snapshotResetTimer);
+                            snapshotResetTimer = 0;
+                        }
                         playbackMemoryGuard.enter();
                     } else {
                         playbackMemoryGuard.exit();
-                        if (playlistSnapshots.size > 0) {
-                            playlistSnapshots.clear();
-                        }
+                        // Defer: a file switch briefly removes the old dialog
+                        // before the new one mounts. Only a sustained close
+                        // should drop the frozen playlist snapshot.
+                        if (snapshotResetTimer) clearTimeout(snapshotResetTimer);
+                        snapshotResetTimer = setTimeout(() => {
+                            snapshotResetTimer = 0;
+                            if (document.querySelectorAll('.file-show').length > 0) return;
+                            if (playlistSnapshots.size > 0) playlistSnapshots.clear();
+                            folderCache.clear();
+                        }, 600);
                     }
                 }
                 hadFileShow = has;
@@ -1527,6 +1644,9 @@ const compareByNumbersThenDate = (a, b) => {
         };
 
         const fetchFileListFor = async (folderUri, force = false) => {
+            const frozen = await fetchFrozenFileList(folderUri);
+            if (frozen) return frozen;
+
             const native = await waitForNativeFolderList(folderUri);
             if (native) return native;
 
@@ -1750,6 +1870,9 @@ const compareByNumbersThenDate = (a, b) => {
 
         const patchLockFromHfsState = (folderUri, lock) => {
             if (!lock) return false;
+            // In frozen mode HFS.state.list is only the current page; treating it as
+            // the complete folder would delete every item outside that page.
+            if (isListCacheFrozen()) return false;
             const st = window.HFS && window.HFS.state;
             if (!st || st.loading || !Array.isArray(st.list)) return false;
             if (normalizeFolderUri(st.uri || '') !== normalizeFolderUri(folderUri)) return false;
@@ -1807,8 +1930,13 @@ const compareByNumbersThenDate = (a, b) => {
 
         const refreshSnapshotFromServer = async (folderUri) => {
             if (!folderUri) return;
+            // A frozen List-cache snapshot must stay unchanged for the whole
+            // player session; only a close/reopen should capture a new one.
+            if (isListCacheFrozen()) return;
             const lock = playlistSnapshots.get(folderUri);
             if (!lock) return;
+            if (playlistRefreshInFlight.has(folderUri)) return;
+            playlistRefreshInFlight.set(folderUri, true);
 
             try {
                 const list = await fetchFileListFor(folderUri, true);
@@ -1846,12 +1974,30 @@ const compareByNumbersThenDate = (a, b) => {
                     changed = true;
                 }
 
+                const seen = new Set(nextOrder);
+                for (const entry of list) {
+                    const name = entry && (entry.n || entry.name);
+                    if (!name || !isVideoName(name) || seen.has(name)) continue;
+                    const item = entryToPlaylistItem(entry, folderUri);
+                    if (!item) continue;
+                    lock.map[name] = item;
+                    nextOrder.push(name);
+                    seen.add(name);
+                    changed = true;
+                }
+                if (nextOrder.length !== lock.order.length) {
+                    lock.order = nextOrder;
+                    changed = true;
+                }
+
                 if (changed) {
                     playlistSnapshots.set(folderUri, lock);
                 }
                 window.dispatchEvent(new CustomEvent('vjs-playlist-refresh', { detail: { folderUri } }));
             } catch (e) {
                 console.warn('[VideoJS] refreshSnapshotFromServer failed:', e);
+            } finally {
+                playlistRefreshInFlight.delete(folderUri);
             }
         };
 
@@ -1878,6 +2024,10 @@ const compareByNumbersThenDate = (a, b) => {
                 if (!fu) return;
                 const lock = playlistSnapshots.get(fu);
                 if (!lock) return;
+                if (isListCacheFrozen()) {
+                    // Keep the snapshot captured when the player opened.
+                    return;
+                }
                 if (patchLockFromHfsState(fu, lock)) {
                     window.dispatchEvent(new CustomEvent('vjs-playlist-refresh', {
                         detail: { folderUri: fu },
@@ -1918,6 +2068,7 @@ const compareByNumbersThenDate = (a, b) => {
             let lastJson = '';
 
             const check = () => {
+                if (isListCacheFrozen()) return;
                 const list = (window.HFS && window.HFS.state && window.HFS.state.list) || [];
                 if (!list.length) return;
                 const json = JSON.stringify(list.map(e => ({
@@ -1936,6 +2087,50 @@ const compareByNumbersThenDate = (a, b) => {
         };
 
         const PlaylistPanel = ({ src, playerRef, open, portrait, onClose, controlsLocked, onToggleControlsLocked, onRegisterNav, onRegisterFailure }) => {
+            const folderUri = getFolderUri(src);
+            React.useEffect(() => {
+                if (!open || !folderUri) return;
+                let armed = false;
+                let timer = 0;
+                const onMenuDelete = (ev) => {
+                    const target = ev.target;
+                    if (!target || !target.closest || !target.closest('#menu-entry-delete')) return;
+                    // Do not touch HFS's menu/delete flow. Only remember that the
+                    // next Delete key belongs to the HFS delete confirmation.
+                    armed = true;
+                    clearTimeout(timer);
+                    timer = setTimeout(() => { armed = false; }, 15000);
+                };
+                const onConfirmKey = (ev) => {
+                    if (!armed || ev.key !== 'Delete') return;
+                    const dialog = document.querySelector('.dialog-confirm');
+                    if (!dialog) return;
+                    const text = (dialog.querySelector('.dialog-title')?.textContent || '') + ' ' + (dialog.textContent || '');
+                    if (!/delete|删除/i.test(text)) return;
+                    const yes = [...dialog.querySelectorAll('button')]
+                        .find(b => /^(yes|确定|确认|ok)$/i.test((b.textContent || '').trim()));
+                    if (!yes) return;
+                    ev.preventDefault();
+                    ev.stopImmediatePropagation();
+                    armed = false;
+                    yes.click();
+                };
+                let observer = null;
+                const closeStaleMenus = () => {
+                    if (!document.querySelector('.dialog-confirm')) return;
+                    document.querySelectorAll('.file-menu').forEach(menu => menu.remove());
+                };
+                observer = new MutationObserver(closeStaleMenus);
+                observer.observe(document.body, { childList: true, subtree: true });
+                document.addEventListener('click', onMenuDelete, true);
+                document.addEventListener('keydown', onConfirmKey, true);
+                return () => {
+                    clearTimeout(timer);
+                    if (observer) observer.disconnect();
+                    document.removeEventListener('click', onMenuDelete, true);
+                    document.removeEventListener('keydown', onConfirmKey, true);
+                };
+            }, [open, folderUri]);
             const [items, setItems] = React.useState(() => {
                 const fu = getFolderUri(src);
                 const lock = fu && playlistSnapshots.get(fu);
@@ -1946,6 +2141,11 @@ const compareByNumbersThenDate = (a, b) => {
                 return fu && folderCache.has(fu) ? folderCache.get(fu) : [];
             });
             const [currentName, setCurrentName] = React.useState('');
+            const [introSkipNames, setIntroSkipNames] = React.useState(() => {
+                const fu = getFolderUri(src);
+                const key = fu ? normalizeFolderUri(fu) : '';
+                return new Set(key ? (introSkipNamesByFolder.get(key) || []) : []);
+            });
             const [loading, setLoading] = React.useState(false);
             const [bitrate, setBitrate] = React.useState(0);
             const [loopCurrent, setLoopCurrent] = React.useState(() => {
@@ -1980,7 +2180,7 @@ const compareByNumbersThenDate = (a, b) => {
             const headerRef = React.useRef(null);
             const listRef = React.useRef(null);
             const currentItemRef = React.useRef(null);
-            const lastAutoScrollKeyRef = React.useRef('');
+            const lastAutoScrollKeyRef = React.useRef(folderUri ? (playlistAutoScrollCache.get(folderUri) || '') : '');
             const autoAdvancingRef = React.useRef(false);
             const initSizeRef = React.useRef(false);
 
@@ -2166,6 +2366,9 @@ const compareByNumbersThenDate = (a, b) => {
             };
 
 
+            const currentNameRef = React.useRef('');
+            currentNameRef.current = currentName;
+
             const itemsRef = React.useRef(items);
             itemsRef.current = items;
 
@@ -2187,16 +2390,30 @@ const compareByNumbersThenDate = (a, b) => {
             const LONG_PRESS_MS = 500;
             const MOVE_THRESHOLD = 10;
 
-            const folderUri = getFolderUri(src);
-
             React.useEffect(() => {
                 const onRefresh = (e) => {
                     if (!e.detail || e.detail.folderUri !== folderUri) return;
                     const lock = playlistSnapshots.get(folderUri);
                     if (lock) setItems(deriveItemsFromLock(lock));
+                    loadIntroSkipNames(folderUri, true);
                 };
                 window.addEventListener('vjs-playlist-refresh', onRefresh);
                 return () => window.removeEventListener('vjs-playlist-refresh', onRefresh);
+            }, [folderUri]);
+
+            React.useEffect(() => {
+                if (!folderUri) return;
+                const key = normalizeFolderUri(folderUri);
+                const apply = () => {
+                    setIntroSkipNames(new Set(introSkipNamesByFolder.get(key) || []));
+                };
+                apply();
+                loadIntroSkipNames(folderUri).then(apply);
+                const onNames = (e) => {
+                    if (!e.detail || normalizeFolderUri(e.detail.folderUri) === key) apply();
+                };
+                window.addEventListener('vjs-intro-skip-names', onNames);
+                return () => window.removeEventListener('vjs-intro-skip-names', onNames);
             }, [folderUri]);
 
             React.useEffect(() => {
@@ -2337,6 +2554,23 @@ const compareByNumbersThenDate = (a, b) => {
                     const currentFilename = getCurrentFilename(player, src);
                     if (!currentFilename) return;
 
+                    const loopFolder = getFolderUri(src);
+                    const loopKey = loopFolder ? loopFolder + currentFilename : '';
+                    if (loopKey && loopStateByUrl.get(loopKey)) {
+                        // Loop the current video from its saved intro-skip point
+                        // instead of restarting from the beginning.
+                        const duration = player.duration();
+                        let start = Number(player.__vjsIntroSkipStart);
+                        if (!isFinite(start) || start <= 0) start = 0;
+                        if (isFinite(duration) && start >= duration - 0.5) start = 0;
+                        try {
+                            player.currentTime(start);
+                            const playPromise = player.play();
+                            if (playPromise && playPromise.catch) playPromise.catch(() => {});
+                        } catch (e) {}
+                        return;
+                    }
+
                     const idx = sortedItems.findIndex(it => it.name === currentFilename);
                     if (idx < 0) return;
 
@@ -2363,6 +2597,19 @@ const compareByNumbersThenDate = (a, b) => {
                 };
             }, [sortedItems, src]);
 
+            // Restore the list scroll position when the panel is remounted by a
+            // file switch. Without this the list jumps back to scrollTop=0 and
+            // the current item looks permanently pinned to the top.
+            React.useLayoutEffect(() => {
+                if (!open || !folderUri) return;
+                const el = listRef.current;
+                if (!el) return;
+                const saved = listScrollCache.get(folderUri);
+                if (typeof saved === 'number' && isFinite(saved)) {
+                    el.scrollTop = saved;
+                }
+            }, [open, folderUri, sortedItems.length]);
+
             React.useLayoutEffect(() => {
                 if (!open || !folderUri) return;
                 if (sortSwitching) return;
@@ -2372,21 +2619,35 @@ const compareByNumbersThenDate = (a, b) => {
                 if (!el) return;
 
                 const currentFilename = getCurrentFilename(playerRef.current, src);
-                if (!currentFilename) return;
-
-                const idx = sortedItems.findIndex(it => it.name === currentFilename);
+                let idx = currentFilename
+                    ? sortedItems.findIndex(it => it.name === currentFilename)
+                    : -1;
+                if (idx < 0 && currentName) {
+                    idx = sortedItems.findIndex(it => it.name === currentName);
+                }
+                if (idx < 0) {
+                    const rendered = el.querySelectorAll('.vjs-playlist-item');
+                    for (let i = 0; i < rendered.length; i++) {
+                        if (rendered[i].classList.contains('is-current')) {
+                            idx = i;
+                            break;
+                        }
+                    }
+                }
                 if (idx < 0) return;
+                const resolvedName = (sortedItems[idx] && sortedItems[idx].name)
+                    || currentName || currentFilename || '';
 
                 // Scroll only when the current video (or the sort order) changes;
                 // plain list updates must not yank the view back from browsing.
-                const scrollKey = `${folderUri}|${currentFilename}|${forceNumericSort ? 'n' : 'd'}`;
+                const scrollKey = `${folderUri}|${resolvedName}|${forceNumericSort ? 'n' : 'd'}`;
                 if (lastAutoScrollKeyRef.current === scrollKey) return;
 
                 const target = el.querySelectorAll('.vjs-playlist-item')[idx];
                 if (target) {
-                    // Keep the current item inside the list viewport without
-                    // forcing it to the top: when switching to the next video,
-                    // a row that is already visible must not jump.
+                    // Do not move a row that is already visible. Once the next
+                    // item reaches the bottom edge, scroll it to the top so
+                    // playback can keep advancing downward.
                     const listRect = el.getBoundingClientRect();
                     const targetRect = target.getBoundingClientRect();
                     const pad = 6;
@@ -2395,16 +2656,85 @@ const compareByNumbersThenDate = (a, b) => {
                     if (above || below) {
                         const prevBehavior = el.style.scrollBehavior;
                         el.style.scrollBehavior = 'auto';
-                        if (above) {
-                            el.scrollTop += targetRect.top - listRect.top - pad;
-                        } else {
-                            el.scrollTop += targetRect.bottom - listRect.bottom + pad;
-                        }
+                        el.scrollTop += targetRect.top - listRect.top - pad;
                         el.style.scrollBehavior = prevBehavior;
+                        listScrollCache.set(folderUri, el.scrollTop);
                     }
                     lastAutoScrollKeyRef.current = scrollKey;
+                    playlistAutoScrollCache.set(folderUri, scrollKey);
                 }
-            }, [open, folderUri, sortedItems, src, sortSwitching, forceNumericSort]);
+            }, [open, folderUri, sortedItems, src, sortSwitching, forceNumericSort, currentName]);
+
+            // Delayed pass: the dialog/list may still be laying out when the
+            // effect above runs, so re-check a few times after it settles. This
+            // also makes the very first open reliably focus the current item.
+            React.useEffect(() => {
+                if (!open || !folderUri) return;
+                let cancelled = false;
+                let timer = null;
+                let attempts = 0;
+
+                const run = () => {
+                    if (cancelled) return;
+                    const el = listRef.current;
+                    if (!el) {
+                        if (attempts++ < 10) timer = setTimeout(run, 200);
+                        return;
+                    }
+                    // A remounted dialog (for example after deleting a file) must not
+                    // yank the restored playlist scroll back to the current row.
+                    const focusName = getCurrentFilename(playerRef.current, src) || currentName;
+                    const focusKey = folderUri + '|' + focusName + '|' + (forceNumericSort ? 'n' : 'd');
+                    if (focusName && playlistAutoScrollCache.get(folderUri) === focusKey) return;
+                    const listRect = el.getBoundingClientRect();
+                    const items = Array.from(el.querySelectorAll('.vjs-playlist-item'));
+                    const idx = items.findIndex(item => item.classList.contains('is-current'));
+                    const showEl = el.closest && el.closest('.file-show');
+                    const shows = document.querySelectorAll('.file-show');
+                    if (!listRect.height || idx < 0 || !showEl || showEl !== shows[shows.length - 1]) {
+                        if (attempts++ < 10) timer = setTimeout(run, 200);
+                        return;
+                    }
+                    const target = items[idx];
+                    const targetRect = target.getBoundingClientRect();
+                    const pad = 6;
+                    const forceFirst = !playlistInitialFocusDone.has(folderUri);
+                    const above = targetRect.top < listRect.top + pad;
+                    const below = targetRect.bottom > listRect.bottom - pad;
+                    if (!forceFirst && !above && !below) return;
+
+                    el.style.scrollBehavior = 'auto';
+                    const before = el.scrollTop;
+                    el.scrollTop += targetRect.top - listRect.top - pad;
+                    el.style.scrollBehavior = '';
+
+                    const afterRect = target.getBoundingClientRect();
+                    const nowVisible = afterRect.top >= listRect.top - 1
+                        && afterRect.bottom <= listRect.bottom + 1;
+                    const moved = Math.abs(el.scrollTop - before) > 0.5;
+                    const atTop = afterRect.top <= listRect.top + pad + 2;
+                    const canScroll = el.scrollHeight > el.clientHeight + 1;
+                    const atMax = canScroll && el.scrollTop >= el.scrollHeight - el.clientHeight - 1;
+
+                    if (forceFirst) {
+                        if (!atTop && !atMax && attempts++ < 10) {
+                            timer = setTimeout(run, 200);
+                            return;
+                        }
+                    } else if (!moved && !nowVisible && attempts++ < 10) {
+                        timer = setTimeout(run, 200);
+                        return;
+                    }
+                    listScrollCache.set(folderUri, el.scrollTop);
+                    if (forceFirst) playlistInitialFocusDone.add(folderUri);
+                };
+
+                timer = setTimeout(run, 200);
+                return () => {
+                    cancelled = true;
+                    if (timer) clearTimeout(timer);
+                };
+            }, [open, folderUri, src, sortedItems.length, currentName]);
 
             React.useEffect(() => {
                 if (!open) {
@@ -2422,7 +2752,6 @@ const compareByNumbersThenDate = (a, b) => {
                 el.addEventListener('scroll', onScroll, { passive: true });
                 return () => {
                     el.removeEventListener('scroll', onScroll);
-                    listScrollCache.set(folderUri, el.scrollTop);
                 };
             }, [open, folderUri]);
 
@@ -2433,28 +2762,23 @@ const compareByNumbersThenDate = (a, b) => {
                     const lock = playlistSnapshots.get(folderUri);
                     if (!lock) return;
 
-                    const st = window.HFS && window.HFS.state;
-                    if (!st || st.loading || !Array.isArray(st.list)) return;
-                    if (normalizeFolderUri(st.uri || '') !== normalizeFolderUri(folderUri)) return;
-                    const hfsList = st.list;
+                    const applyList = (hfsList, allowAutoAdvance = true) => {
+                        if (!Array.isArray(hfsList) || !hfsList.length) return;
 
-                    const hfsByName = new Map();
-                    hfsList.forEach(e => {
-                        const n = e && (e.n || e.name);
-                        if (n && isVideoName(n)) hfsByName.set(n, e);
-                    });
+                        const prevOrder = [...lock.order];
+                        const currentFilename = getCurrentFilename(playerRef.current, src) || currentNameRef.current;
+                        const seen = new Set();
+                        const nextOrder = [];
+                        let removedCurrent = false;
+                        let changed = false;
 
-                    const prevOrder = lock.order;
-                    const nextOrder = [];
-                    let removedAny = false;
-                    let removedCurrent = false;
-                    let changed = false;
-                    const currentFilename = getCurrentFilename(playerRef.current, src);
-
-                    for (const name of prevOrder) {
-                        if (hfsByName.has(name)) {
+                        for (const entry of hfsList) {
+                            const name = entry && (entry.n || entry.name);
+                            if (!name || !isVideoName(name) || seen.has(name)) continue;
+                            const item = entryToPlaylistItem(entry, folderUri);
+                            if (!item) continue;
+                            seen.add(name);
                             nextOrder.push(name);
-                            const entry = hfsByName.get(name);
                             const cur = lock.map[name];
                             if (cur) {
                                 const newComment = (entry.comment !== undefined && entry.comment !== null && String(entry.comment).trim() !== '')
@@ -2464,68 +2788,68 @@ const compareByNumbersThenDate = (a, b) => {
                                     lock.map[name] = { ...cur, comment: newComment, size: newSize };
                                     changed = true;
                                 }
+                            } else {
+                                lock.map[name] = item;
+                                changed = true;
                             }
-                        } else {
-                            removedAny = true;
+                        }
+
+                        for (const name of prevOrder) {
+                            if (seen.has(name)) continue;
                             if (name === currentFilename) removedCurrent = true;
                             delete lock.map[name];
                             changed = true;
                         }
-                    }
 
-                    const seen = new Set(nextOrder);
-                    for (const entry of hfsList) {
-                        const n = entry && (entry.n || entry.name);
-                        if (!n || !isVideoName(n) || seen.has(n)) continue;
-                        const item = entryToPlaylistItem(entry, folderUri);
-                        if (!item) continue;
-                        lock.map[n] = item;
-                        nextOrder.push(n);
-                        seen.add(n);
-                        changed = true;
-                    }
+                        if (nextOrder.length !== prevOrder.length || nextOrder.some((n, i) => n !== prevOrder[i])) {
+                            lock.order = nextOrder;
+                            changed = true;
+                        }
 
-                    if (nextOrder.length !== prevOrder.length || nextOrder.some((n, i) => n !== prevOrder[i])) {
-                        lock.order = nextOrder;
-                        changed = true;
-                    }
+                        if (!changed) return;
 
-                    if (!changed) return;
+                        playlistSnapshots.set(folderUri, lock);
+                        setItems(deriveItemsFromLock(lock));
 
-                    playlistSnapshots.set(folderUri, lock);
-                    setItems(deriveItemsFromLock(lock));
-
-                    if (removedCurrent && !autoAdvancingRef.current) {
-                        const player = playerRef.current;
-                        if (player && !player.isDisposed() && currentFilename) {
-                            releasePlayer(player);
-                            const oldIdx = prevOrder.indexOf(currentFilename);
-                            let nextItem = null;
-                            for (let i = oldIdx + 1; i < prevOrder.length; i++) {
-                                const nm = prevOrder[i];
-                                if (lock.map[nm]) { nextItem = lock.map[nm]; break; }
-                            }
-                            if (!nextItem) {
-                                for (let i = prevOrder.length - 1; i >= 0; i--) {
-                                    const nm = prevOrder[i];
-                                    if (lock.map[nm]) { nextItem = lock.map[nm]; break; }
+                        if (removedCurrent && allowAutoAdvance && !autoAdvancingRef.current) {
+                            const player = playerRef.current;
+                            if (player && !player.isDisposed() && currentFilename) {
+                                releasePlayer(player);
+                                const oldIdx = prevOrder.indexOf(currentFilename);
+                                // The next visible row after removal is the item that
+                                // now occupies the removed row's old position.
+                                let nextItem = nextOrder[oldIdx] ? lock.map[nextOrder[oldIdx]] : null;
+                                if (!nextItem && nextOrder.length) nextItem = lock.map[nextOrder[0]];
+                                if (nextItem) {
+                                    autoAdvancingRef.current = true;
+                                    requestAnimationFrame(() => requestAnimationFrame(() => {
+                                        try {
+                                            handleSelectRef.current && handleSelectRef.current(nextItem);
+                                        } finally {
+                                            autoAdvancingRef.current = false;
+                                        }
+                                    }));
+                                } else {
+                                    setCurrentName('');
                                 }
                             }
-
-                            if (nextItem) {
-                                autoAdvancingRef.current = true;
-                                requestAnimationFrame(() => requestAnimationFrame(() => {
-                                    try {
-                                        handleSelectRef.current && handleSelectRef.current(nextItem);
-                                    } finally {
-                                        autoAdvancingRef.current = false;
-                                    }
-                                }));
-                            } else {
-                                setCurrentName('');
-                            }
                         }
+                    };
+
+                    if (isListCacheFrozen()) {
+                        // The session lc_all cache is updated locally by List-cache
+                        // without rebuilding the frozen database. Applying it keeps
+                        // the playlist row count in sync after a delete/upload.
+                        fetchFileListFor(folderUri, true)
+                            .then(list => { if (list && list.length) applyList(list, false); })
+                            .catch(() => {});
+                        return;
                     }
+
+                    const st = window.HFS && window.HFS.state;
+                    if (!st || st.loading || !Array.isArray(st.list)) return;
+                    if (normalizeFolderUri(st.uri || '') !== normalizeFolderUri(folderUri)) return;
+                    applyList(st.list);
                 };
 
                 const scheduleSync = () => {
@@ -2537,10 +2861,15 @@ const compareByNumbersThenDate = (a, b) => {
                     });
                 };
 
+                const onSyncRequest = (e) => {
+                    if (e && e.detail && e.detail.folderUri === folderUri) scheduleSync();
+                };
+
                 scheduleSync();
+                window.addEventListener('vjs-playlist-sync', onSyncRequest);
 
                 let observer = null;
-                const listEl = document.querySelector('.list');
+                const listEl = document.querySelector('.vjs-playlist-list');
                 if (listEl) {
                     observer = new MutationObserver(scheduleSync);
                     observer.observe(listEl, { childList: true, subtree: true, characterData: true });
@@ -2549,6 +2878,7 @@ const compareByNumbersThenDate = (a, b) => {
                 const interval = setInterval(scheduleSync, 2500);
 
                 return () => {
+                    window.removeEventListener('vjs-playlist-sync', onSyncRequest);
                     if (observer) observer.disconnect();
                     clearInterval(interval);
                 };
@@ -2567,7 +2897,7 @@ const compareByNumbersThenDate = (a, b) => {
                 const name = item && item.name ? item.name : getCurrentFilename(player, src);
                 const key = fu && name ? fu + name : '';
                 const loopOn = key ? !!loopStateByUrl.get(key) : false;
-                try { player.loop(loopOn); } catch (e) {}
+                try { player.loop(false); } catch (e) {}
                 setLoopCurrent(loopOn);
             };
 
@@ -2585,7 +2915,7 @@ const compareByNumbersThenDate = (a, b) => {
                 if (next) loopStateByUrl.set(key, true);
                 else loopStateByUrl.delete(key);
                 if (player && !player.isDisposed()) {
-                    try { player.loop(next); } catch (err) {}
+                    try { player.loop(false); } catch (err) {}
                 }
                 setLoopCurrent(next);
             };
@@ -2594,6 +2924,9 @@ const compareByNumbersThenDate = (a, b) => {
                 if (!fromFailure) resetAutoSkipFailure();
                 const player = playerRef && playerRef.current;
                 if (!player || player.isDisposed()) return;
+
+                const listEl = listRef.current;
+                if (listEl && open) listScrollCache.set(folderUri, listEl.scrollTop);
 
                 const playerSrc = (() => {
                     try { return decodeURI(player.currentSrc().split('?')[0]); } catch { return ''; }
@@ -2625,7 +2958,7 @@ const compareByNumbersThenDate = (a, b) => {
 
                 if (isWrapperFullscreen()) {
                     player.src({ src: item.url, type: determineMimeType(item.url) });
-                    try { player.loop(loopOn); } catch (e) {}
+                    try { player.loop(false); } catch (e) {}
                     setLoopCurrent(loopOn);
                     if (wasPlaying) {
                         const p = player.play();
@@ -2642,7 +2975,7 @@ const compareByNumbersThenDate = (a, b) => {
                 const entry = findHfsEntryByName(item.name);
                 if (!entry || typeof HFS.fileShow !== 'function') {
                     player.src({ src: item.url, type: determineMimeType(item.url) });
-                    try { player.loop(loopOn); } catch (e) {}
+                    try { player.loop(false); } catch (e) {}
                     setLoopCurrent(loopOn);
                     if (wasPlaying) {
                         const p = player.play();
@@ -2664,7 +2997,7 @@ const compareByNumbersThenDate = (a, b) => {
                 } catch (e) {
                     console.warn('[VideoJS] HFS.fileShow threw:', e);
                     player.src({ src: item.url, type: determineMimeType(item.url) });
-                    try { player.loop(loopOn); } catch (err) {}
+                    try { player.loop(false); } catch (err) {}
                     setLoopCurrent(loopOn);
                     if (wasPlaying) {
                         const p = player.play();
@@ -2696,7 +3029,7 @@ const compareByNumbersThenDate = (a, b) => {
                                 if (newPlayer && !newPlayer.isDisposed()) {
                                     transferRef.player = newPlayer;
                                     transferRef.videoEl = newVideoEl;
-                                    try { newPlayer.loop(loopOn); } catch (e) {}
+                                    try { newPlayer.loop(false); } catch (e) {}
                                     if (wasPlaying) {
                                         const playPromise = newPlayer.play();
                                         if (playPromise && playPromise.catch) playPromise.catch(() => {});
@@ -3004,6 +3337,7 @@ const compareByNumbersThenDate = (a, b) => {
                     key: 'list',
                 }, sortedItems.map((item) => {
                     const isCurrent = item.name === currentName;
+                    const hasIntroSkip = introSkipNames.has(item.name);
                     return h('div', {
                         key: item.url,
                         ref: isCurrent ? currentItemRef : null,
@@ -3023,14 +3357,17 @@ const compareByNumbersThenDate = (a, b) => {
                         onTouchCancel: () => clearGestureTimer(),
                     }, [
                         h('span', {
-                            className: 'vjs-playlist-item-icon' + (isCurrent && loopCurrent ? ' is-loop' : ''),
-                            title: isCurrent
+                            className: 'vjs-playlist-item-icon'
+                                + (isCurrent && loopCurrent ? ' is-loop' : '')
+                                + (hasIntroSkip ? ' has-intro-skip' : ''),
+                            title: (isCurrent
                                 ? (loopCurrent ? 'Loop current video (click to disable)' : 'Loop current video (click to enable)')
-                                : '▶\uFE0E',
+                                : '▶\uFE0E')
+                                + (hasIntroSkip ? ' · Intro skip saved' : ''),
                             onClick: (e) => {
                                 if (isCurrent) toggleLoopCurrent(e);
                             },
-                        }, isCurrent && loopCurrent ? '₪\uFE0E' : '▶\uFE0E'),
+                        }, (isCurrent && loopCurrent ? '₪\uFE0E' : '▶\uFE0E') + (hasIntroSkip ? '|' : '')),
                         h('span', { className: 'vjs-playlist-item-name' }, [
                             h('span', { className: 'vjs-playlist-item-name-text', key: 'name' }, item.name),
                             (item.episode || item.comment) && h('span', { className: 'vjs-playlist-item-meta', key: 'meta' }, [
@@ -3510,7 +3847,7 @@ const compareByNumbersThenDate = (a, b) => {
                     if (delta) showSeekHint(player, delta, true);
                     return;
                 }
-                if (delta) showSeekHint(player, delta);
+                if (delta) showSeekHint(player, delta, false, time);
                 return originalUserSeek.call(this, time);
             };
 
@@ -3724,14 +4061,6 @@ const compareByNumbersThenDate = (a, b) => {
                 }
             };
 
-            const flashIntroSkip = (el) => {
-                if (!el) return;
-                el.classList.remove('is-intro-skip-flash');
-                void el.offsetWidth;
-                el.classList.add('is-intro-skip-flash');
-                setTimeout(() => el.classList.remove('is-intro-skip-flash'), 1400);
-            };
-
             const flashIntroSkipCountdown = () => {
                 let el = introSkipElRef.current;
                 if (!el || !el.isConnected) {
@@ -3750,7 +4079,7 @@ const compareByNumbersThenDate = (a, b) => {
                 el.__vjsIntroSkipLabelTimer = setTimeout(() => {
                     el.classList.remove('is-intro-skip-label');
                     el.__vjsIntroSkipLabelTimer = null;
-                }, 1900);
+                }, 800);
             };
 
             const saveIntroSkip = async (el) => {
@@ -3763,10 +4092,23 @@ const compareByNumbersThenDate = (a, b) => {
                 }
                 const uri = getIntroSkipUri();
                 if (!uri || !HFS.customRestCall) return;
+                const folder = getFolderUri(uri);
+                const name = getCurrentFilename(player, uri) || (() => {
+                    try { return decodeURIComponent((uri.split('/').pop() || '').split('?')[0]); }
+                    catch (e) { return ''; }
+                })();
+                const wasMarked = !!(name && (introSkipNamesByFolder.get(normalizeFolderUri(folder)) || new Set()).has(name));
+                const prevStart = player.__vjsIntroSkipStart;
+                player.__vjsIntroSkipStart = time;
+                // Update the playlist icon as soon as the user marks the skip;
+                // roll it back only if saving fails.
+                if (name) updateIntroSkipName(folder, name, true);
                 try {
                     await HFS.customRestCall('introSkipSet', { uri, time });
-                    flashIntroSkip(el);
+                    flashIntroSkipCountdown();
                 } catch (e) {
+                    player.__vjsIntroSkipStart = prevStart;
+                    if (name && !wasMarked) updateIntroSkipName(folder, name, false);
                     console.warn('[VideoJS] Failed to save intro skip:', e);
                     const detail = e && e.message ? `: ${e.message}` : '';
                     notify(player, `Could not save intro skip${detail}`, 'error', 3000);
@@ -3777,12 +4119,23 @@ const compareByNumbersThenDate = (a, b) => {
                 const player = playerRef.current;
                 const uri = getIntroSkipUri();
                 if (!uri || !HFS.customRestCall) return;
+                const folder = getFolderUri(uri);
+                const name = getCurrentFilename(player, uri) || (() => {
+                    try { return decodeURIComponent((uri.split('/').pop() || '').split('?')[0]); }
+                    catch (e) { return ''; }
+                })();
+                const wasMarked = !!(name && (introSkipNamesByFolder.get(normalizeFolderUri(folder)) || new Set()).has(name));
+                const prevStart = player.__vjsIntroSkipStart;
+                player.__vjsIntroSkipStart = 0;
+                if (name) updateIntroSkipName(folder, name, false);
                 try {
                     const res = await HFS.customRestCall('introSkipDelete', { uri });
                     if (res && res.removed) {
                         notify(player, 'Intro skip cleared', 'info', 1200);
                     }
                 } catch (e) {
+                    player.__vjsIntroSkipStart = prevStart;
+                    if (name && wasMarked) updateIntroSkipName(folder, name, true);
                     console.warn('[VideoJS] Failed to clear intro skip:', e);
                     const detail = e && e.message ? `: ${e.message}` : '';
                     notify(player, `Could not clear intro skip${detail}`, 'error', 3000);
@@ -4424,12 +4777,13 @@ const compareByNumbersThenDate = (a, b) => {
                 if (introSkipAppliedRef.current === key) return;
                 const player = playerRef.current;
                 if (!player || player.isDisposed()) return;
+                player.__vjsIntroSkipStart = 0;
                 let cancelled = false;
 
                 const apply = async () => {
                     try {
                         const res = await HFS.customRestCall('introSkipGet', { uri });
-                        if (cancelled || !res || typeof res.time !== 'number' || !isFinite(res.time) || res.time < 1) return;
+                        if (cancelled || !res || typeof res.time !== 'number' || !isFinite(res.time) || res.time < 0.5) return;
                         const p = playerRef.current;
                         if (!p || p.isDisposed()) return;
                         const run = () => {
@@ -4437,6 +4791,7 @@ const compareByNumbersThenDate = (a, b) => {
                             const duration = p.duration();
                             if (!isFinite(duration) || duration <= 0) return;
                             const target = Math.min(res.time, duration - 2);
+                            p.__vjsIntroSkipStart = target > 0 ? target : 0;
                             if (target <= 1) return;
                             if (p.currentTime() < target - 1) {
                                 p.currentTime(target);
@@ -4502,7 +4857,7 @@ const compareByNumbersThenDate = (a, b) => {
                             const name = getCurrentFilename(player, props.src);
                             const key = fu && name ? fu + name : '';
                             const loopOn = key ? !!loopStateByUrl.get(key) : false;
-                            try { player.loop(loopOn); } catch (e) {}
+                            try { player.loop(false); } catch (e) {}
 
                             if (C.autoplay || conversionMode) {
                                 const p = player.play();
