@@ -4079,7 +4079,7 @@ const compareByNumbersThenDate = (a, b) => {
                 el.__vjsIntroSkipLabelTimer = setTimeout(() => {
                     el.classList.remove('is-intro-skip-label');
                     el.__vjsIntroSkipLabelTimer = null;
-                }, 800);
+                }, 500);
             };
 
             const saveIntroSkip = async (el) => {

@@ -1917,12 +1917,6 @@ body.vjs-playlist-resizing {
   font-weight: 600;
   letter-spacing: 0.04em;
   pointer-events: none;
-  animation: vjs-intro-skip-label 0.35s ease-in-out 2 !important;
-}
-
-@keyframes vjs-intro-skip-label {
-  0%, 100% { opacity: 0; }
-  20%, 80% { opacity: 1; }
 }
 
 @keyframes vjs-playlist-title-breathe {
