@@ -68,6 +68,8 @@
         C.enable_ffmpeg_transcoding = C.transcoding_mode === 'builtin';
         C.enable_transcoding_seeking = C.transcoding_mode === 'builtin' && !!C.enable_transcoding_seeking;
 
+        const isLoggedIn = () => !!(window.HFS && window.HFS.state && window.HFS.state.username);
+
         const BRAKE_SEEK_THRESHOLD = 30;
         const VIDEO_EXTS = ['.mp4', '.webm', '.ogv', '.mov'];
 
@@ -2233,6 +2235,11 @@ const compareByNumbersThenDate = (a, b) => {
                         panel.style.maxHeight = 'none';
                         lastPortraitPlaylistHeight = next;
                     } else {
+                        // Leaving portrait: remove the inline height set for
+                        // the bottom sheet, otherwise the landscape panel only
+                        // shows a small strip when no saved width exists.
+                        panel.style.height = '';
+                        panel.style.maxHeight = '';
                         let savedPx = readPlaylistWidthPx();
                         if (savedPx == null) {
                             const legacyRatio = readPlaylistWidthLegacyRatio();
@@ -2257,8 +2264,6 @@ const compareByNumbersThenDate = (a, b) => {
                             const cur = parseFloat(panel.style.width);
                             if (!firstRun && isFinite(cur) && Math.abs(next - cur) < 24) return;
                             if (noTransition) { panel.classList.add('no-transition'); transitionOff = true; }
-                            panel.style.height = '';
-                            panel.style.maxHeight = '';
                             panel.style.width = next + 'px';
                             panel.style.maxWidth = 'none';
                             lastLandscapePlaylistWidth = next;
@@ -4099,6 +4104,10 @@ const compareByNumbersThenDate = (a, b) => {
                 }
                 const uri = getIntroSkipUri();
                 if (!uri || !HFS.customRestCall) return;
+                if (!isLoggedIn()) {
+                    notify(player, 'Log in to save the intro skip', 'info', 2000);
+                    return;
+                }
                 const folder = getFolderUri(uri);
                 const name = getCurrentFilename(player, uri) || (() => {
                     try { return decodeURIComponent((uri.split('/').pop() || '').split('?')[0]); }
@@ -4126,6 +4135,10 @@ const compareByNumbersThenDate = (a, b) => {
                 const player = playerRef.current;
                 const uri = getIntroSkipUri();
                 if (!uri || !HFS.customRestCall) return;
+                if (!isLoggedIn()) {
+                    notify(player, 'Log in to clear the intro skip', 'info', 2000);
+                    return;
+                }
                 const folder = getFolderUri(uri);
                 const name = getCurrentFilename(player, uri) || (() => {
                     try { return decodeURIComponent((uri.split('/').pop() || '').split('?')[0]); }

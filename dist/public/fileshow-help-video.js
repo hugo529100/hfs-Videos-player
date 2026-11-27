@@ -251,7 +251,7 @@
                 row(['\u26F6\uFE0E'], 'Fullscreen'),
                 row(['Progress bar'], 'Buffered and played ranges'),
                 row(['Time labels'], 'Current / total, remaining time'),
-                row(['Click countdown'], 'Save the current time as the intro-skip position; the countdown flashes SKIP'),
+                row(['Click countdown'], 'Save the current time as the intro-skip position (login required); the countdown flashes SKIP'),
                 row(['Long-press countdown'], 'Clear the saved intro-skip position'),
                 note('Videos with a saved intro skip show the playlist icon as \u25B6\uFE0E|.'),
                 note('Next time this video opens it jumps to the saved position; the countdown briefly shows SKIP. Records are kept in the video folder\u2019s cache/intro-skip.json.'),

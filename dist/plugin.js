@@ -1,5 +1,5 @@
 exports.description = "A lightweight Video.js player for HFS with stable playlist navigation, per-video intro-skip memory, built-in FFmpeg or unsupported-videos decoding, subtitle integration, resume playback, keyboard shortcuts and mobile gestures.";
-exports.version = 5.3;
+exports.version = 5.5;
 exports.apiRequired = 12.92; // customRest (intro-skip cache API)
 exports.repo = "hugo529100/hfs-Videos-player";
 exports.frontend_css = [
@@ -61,7 +61,7 @@ exports.config = {
         showIf: x => x.config_tab === 'interaction',
         type: 'boolean', defaultValue: true,
         label: "Enable Keyboard Hotkeys",
-        helperText: "Space (Play/Pause), F (Fullscreen), ←/→ (Seek), ↑/↓ (Previous/Next Video).",
+        helperText: "Space (Play/Pause), F (Fullscreen), Left/Right (Seek), Up/Down (Previous/Next Video).",
         frontend: true
     },
     hotkeySeekStep: {
@@ -382,6 +382,7 @@ exports.init = api => {
                 return { time: isFinite(time) ? time : null };
             },
             async introSkipSet({ uri, time }, ctx) {
+                if (!api.getCurrentUsername(ctx)) throw new Error('login required');
                 const target = await resolveIntroTarget(uri, ctx);
                 const value = Number(time);
                 if (!isFinite(value) || value < 0) throw new Error('invalid time');
@@ -405,6 +406,7 @@ exports.init = api => {
                 return { skips: (store.skips && typeof store.skips === 'object') ? store.skips : {} };
             },
             async introSkipDelete({ uri }, ctx) {
+                if (!api.getCurrentUsername(ctx)) throw new Error('login required');
                 const target = await resolveIntroTarget(uri, ctx);
                 const file = introCachePath(target.dir);
                 const store = await loadIntroStore(file);
