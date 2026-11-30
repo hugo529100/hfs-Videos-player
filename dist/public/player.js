@@ -473,47 +473,6 @@
             return s;
         };
 
-        const isListCacheFrozen = () =>
-            !!(document.body && document.body.classList && document.body.classList.contains('lc-frozen'));
-
-        const applyFixedOrder = (list) => {
-            if (!Array.isArray(list) || list.length < 2) return list;
-            if (!window.HFS || typeof window.HFS.emit !== 'function') return list;
-            const rank = new Map(list.map((entry, index) => [entry, index]));
-            try {
-                return [...list].sort((a, b) => {
-                    const custom = window.HFS.emit('sortCompare', { a, b }).find(Boolean);
-                    return custom || (rank.get(a) - rank.get(b));
-                });
-            } catch (e) {
-                return list;
-            }
-        };
-
-        // List-cache keeps the complete frozen listing behind lc_all. HFS.state.list
-        // is only the visible page in frozen mode, so using it as a playlist source
-        // truncates the list to the first page.
-        const fetchFrozenFileList = async (folderUri) => {
-            try {
-                if (!window.HFS || typeof window.HFS.customRestCall !== 'function') return null;
-                const meta = await window.HFS.customRestCall('lc_meta', { uri: folderUri });
-                if (!meta || !meta.frozen) return null;
-                const all = await window.HFS.customRestCall('lc_all', { uri: folderUri });
-                if (!all || !Array.isArray(all.entries)) return null;
-                // Prefer the exact visible order from List-cache (native sort plus
-                // Fixed-folder-order comment tags); fall back to applying the HFS
-                // sortCompare overlay to the frozen entries.
-                const ordered = typeof window.__listCacheOrdered === 'function'
-                    ? window.__listCacheOrdered(folderUri)
-                    : null;
-                if (Array.isArray(ordered) && ordered.length)
-                    return ordered;
-                return applyFixedOrder(all.entries);
-            } catch (e) {
-                return null;
-            }
-        };
-
         const getNativeFolderList = (folderUri) => {
             const st = window.HFS && window.HFS.state;
             if (!st || st.loading || !Array.isArray(st.list)) return null;
@@ -790,7 +749,7 @@ html.${PLAYBACK_ROOT_CLASS} * {
                             if (document.querySelectorAll('.file-show').length > 0) return;
                             if (playlistSnapshots.size > 0) playlistSnapshots.clear();
                             folderCache.clear();
-                        }, 600);
+                        }, 1200);
                     }
                 }
                 hadFileShow = has;
@@ -1653,9 +1612,6 @@ const compareByNumbersThenDate = (a, b) => {
         };
 
         const fetchFileListFor = async (folderUri, force = false) => {
-            const frozen = await fetchFrozenFileList(folderUri);
-            if (frozen) return frozen;
-
             const native = await waitForNativeFolderList(folderUri);
             if (native) return native;
 
@@ -1879,9 +1835,6 @@ const compareByNumbersThenDate = (a, b) => {
 
         const patchLockFromHfsState = (folderUri, lock) => {
             if (!lock) return false;
-            // In frozen mode HFS.state.list is only the current page; treating it as
-            // the complete folder would delete every item outside that page.
-            if (isListCacheFrozen()) return false;
             const st = window.HFS && window.HFS.state;
             if (!st || st.loading || !Array.isArray(st.list)) return false;
             if (normalizeFolderUri(st.uri || '') !== normalizeFolderUri(folderUri)) return false;
@@ -1939,9 +1892,6 @@ const compareByNumbersThenDate = (a, b) => {
 
         const refreshSnapshotFromServer = async (folderUri) => {
             if (!folderUri) return;
-            // A frozen List-cache snapshot must stay unchanged for the whole
-            // player session; only a close/reopen should capture a new one.
-            if (isListCacheFrozen()) return;
             const lock = playlistSnapshots.get(folderUri);
             if (!lock) return;
             if (playlistRefreshInFlight.has(folderUri)) return;
@@ -2033,10 +1983,6 @@ const compareByNumbersThenDate = (a, b) => {
                 if (!fu) return;
                 const lock = playlistSnapshots.get(fu);
                 if (!lock) return;
-                if (isListCacheFrozen()) {
-                    // Keep the snapshot captured when the player opened.
-                    return;
-                }
                 if (patchLockFromHfsState(fu, lock)) {
                     window.dispatchEvent(new CustomEvent('vjs-playlist-refresh', {
                         detail: { folderUri: fu },
@@ -2077,7 +2023,6 @@ const compareByNumbersThenDate = (a, b) => {
             let lastJson = '';
 
             const check = () => {
-                if (isListCacheFrozen()) return;
                 const list = (window.HFS && window.HFS.state && window.HFS.state.list) || [];
                 if (!list.length) return;
                 const json = JSON.stringify(list.map(e => ({
@@ -2097,49 +2042,7 @@ const compareByNumbersThenDate = (a, b) => {
 
         const PlaylistPanel = ({ src, playerRef, open, portrait, onClose, controlsLocked, onToggleControlsLocked, onRegisterNav, onRegisterFailure }) => {
             const folderUri = getFolderUri(src);
-            React.useEffect(() => {
-                if (!open || !folderUri) return;
-                let armed = false;
-                let timer = 0;
-                const onMenuDelete = (ev) => {
-                    const target = ev.target;
-                    if (!target || !target.closest || !target.closest('#menu-entry-delete')) return;
-                    // Do not touch HFS's menu/delete flow. Only remember that the
-                    // next Delete key belongs to the HFS delete confirmation.
-                    armed = true;
-                    clearTimeout(timer);
-                    timer = setTimeout(() => { armed = false; }, 15000);
-                };
-                const onConfirmKey = (ev) => {
-                    if (!armed || ev.key !== 'Delete') return;
-                    const dialog = document.querySelector('.dialog-confirm');
-                    if (!dialog) return;
-                    const text = (dialog.querySelector('.dialog-title')?.textContent || '') + ' ' + (dialog.textContent || '');
-                    if (!/delete|删除/i.test(text)) return;
-                    const yes = [...dialog.querySelectorAll('button')]
-                        .find(b => /^(yes|确定|确认|ok)$/i.test((b.textContent || '').trim()));
-                    if (!yes) return;
-                    ev.preventDefault();
-                    ev.stopImmediatePropagation();
-                    armed = false;
-                    yes.click();
-                };
-                let observer = null;
-                const closeStaleMenus = () => {
-                    if (!document.querySelector('.dialog-confirm')) return;
-                    document.querySelectorAll('.file-menu').forEach(menu => menu.remove());
-                };
-                observer = new MutationObserver(closeStaleMenus);
-                observer.observe(document.body, { childList: true, subtree: true });
-                document.addEventListener('click', onMenuDelete, true);
-                document.addEventListener('keydown', onConfirmKey, true);
-                return () => {
-                    clearTimeout(timer);
-                    if (observer) observer.disconnect();
-                    document.removeEventListener('click', onMenuDelete, true);
-                    document.removeEventListener('keydown', onConfirmKey, true);
-                };
-            }, [open, folderUri]);
+
             const [items, setItems] = React.useState(() => {
                 const fu = getFolderUri(src);
                 const lock = fu && playlistSnapshots.get(fu);
@@ -2847,16 +2750,6 @@ const compareByNumbersThenDate = (a, b) => {
                             }
                         }
                     };
-
-                    if (isListCacheFrozen()) {
-                        // The session lc_all cache is updated locally by List-cache
-                        // without rebuilding the frozen database. Applying it keeps
-                        // the playlist row count in sync after a delete/upload.
-                        fetchFileListFor(folderUri, true)
-                            .then(list => { if (list && list.length) applyList(list, false); })
-                            .catch(() => {});
-                        return;
-                    }
 
                     const st = window.HFS && window.HFS.state;
                     if (!st || st.loading || !Array.isArray(st.list)) return;
@@ -3666,6 +3559,7 @@ const compareByNumbersThenDate = (a, b) => {
                 }
 
                 const target = e.target;
+                const touch = e.changedTouches[0];
                 if (target.closest && (
                     target.closest('.vjs-control-bar') ||
                     target.closest('.vjs-progress-control') ||
@@ -3677,8 +3571,17 @@ const compareByNumbersThenDate = (a, b) => {
                     lastTouchTime = now;
                     return;
                 }
+                if (touch && isSeekClickArea(player, {
+                    target,
+                    clientX: touch.clientX,
+                    clientY: touch.clientY,
+                })) {
+                    // A finger pressing the upper edge of the progress bar must
+                    // not become a play/pause tap.
+                    lastTouchTime = now;
+                    return;
+                }
 
-                const touch = e.changedTouches[0];
                 let rect = e.currentTarget.getBoundingClientRect();
                 if (rect.width === 0 && videoElementRef.current) {
                     rect = videoElementRef.current.getBoundingClientRect();
@@ -3864,6 +3767,31 @@ const compareByNumbersThenDate = (a, b) => {
             };
 
             SeekBar.prototype.__hfsFastForward = true;
+        };
+
+        const isSeekClickArea = (player, event) => {
+            const target = event && event.target;
+            if (target && target.closest && target.closest(
+                '.vjs-progress-control, .vjs-progress-holder, .vjs-seek-bar'
+            )) {
+                return true;
+            }
+            const controlBar = player && player.getChild && player.getChild('controlBar');
+            const progress = controlBar && controlBar.getChild && controlBar.getChild('progressControl');
+            const progressEl = progress && progress.el && progress.el();
+            if (!progressEl || !event)
+                return false;
+            const r = progressEl.getBoundingClientRect();
+            // A small guard band above the progress bar prevents a near-miss
+            // seek from being handled as a play/pause click. 24px = previous
+            // 14px plus the requested extra 10px isolation above the bar.
+            const padAbove = 24;
+            const padBelow = 14;
+            return r.height > 0
+                && event.clientX >= r.left
+                && event.clientX <= r.right
+                && event.clientY >= r.top - padAbove
+                && event.clientY <= r.bottom + padBelow;
         };
 
         const setupHotkeys = (player, notify, playlistNavRef) => {
@@ -4469,6 +4397,14 @@ const compareByNumbersThenDate = (a, b) => {
                     },
                     userActions: {
                         hotkeys: false,
+                        click: function (event) {
+                            // Ignore clicks on/next to the progress bar: they are
+                            // for seeking and must not toggle play/pause.
+                            if (isSeekClickArea(this, event))
+                                return;
+                            if (this.paused()) this.play();
+                            else this.pause();
+                        },
                         doubleClick: () => {
                             const p = playerRef.current;
                             if (!p || p.isDisposed()) return;
