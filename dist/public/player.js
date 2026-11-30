@@ -5064,16 +5064,28 @@ const compareByNumbersThenDate = (a, b) => {
             const apply = () => {
                 const show = document.querySelector('.file-show');
                 if (!show) return;
-                const button = show.querySelector('.bar button[aria-pressed]');
+                // 只有「影片」的 file-show 才處理：這個 guard 是為了隱藏原生
+                // 自動播放開關，但 .bar button[aria-pressed] 也會選到其他外掛的
+                // 按鈕（例如 Image-browser 的 Countdown-load Ⓒ/Ⓣ），
+                // 對圖片檢視器套用會把別人的按鈕藏起來、排版也跟著亂。
+                if (!show.querySelector('video')) return;
+                const bar = show.querySelector('.bar');
+                if (!bar) return;
+                // 只挑「原生自動播放開關」：它在 .controls 裡、緊鄰 help 按鈕，
+                // 而且是 HFS 建立、不是外掛插入的（外掛按鈕都有 id 或特殊 class）。
+                const button = [...bar.querySelectorAll('button[aria-pressed]')]
+                    .find(b => !b.id && !b.classList.contains('ib-countdown-btn'));
                 if (!button) return;
-                button.style.display = 'none';
+                if (button.style.display !== 'none') button.style.display = 'none';
                 // HFS wraps the switch in its own <div>; leaving that empty
                 // wrapper in the flex row creates one extra gap next to Help.
                 const wrapper = button.parentElement;
-                if (wrapper && !wrapper.classList.contains('controls'))
+                if (wrapper && !wrapper.classList.contains('controls') &&
+                    wrapper.style.display !== 'none') {
                     wrapper.style.display = 'none';
+                }
                 if (button.getAttribute('aria-pressed') === 'true') {
-                    try { button.click(); } catch (e) {}
+                    try { button.click(); } catch (e) { }
                 }
             };
             autoplayGuardObserver = new MutationObserver(apply);
