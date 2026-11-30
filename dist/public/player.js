@@ -51,6 +51,7 @@
             enableHotkeys: rawConfig.enableHotkeys ?? true,
             hotkeySeekStep: parseInt(rawConfig.hotkeySeekStep) || 5,
             resumePlayback: rawConfig.resumePlayback ?? true,
+            disableAutoplay: rawConfig.disableAutoplay ?? true,
             scrollSeekStep: parseFloat(rawConfig.scrollSeekStep) || 1,
             doubleTapSeekSeconds: parseInt(rawConfig.doubleTapSeekSeconds) || 10,
             longPressSpeedRate: Math.min(4, Math.max(1.25, parseFloat(rawConfig.longPressSpeedRate) || 2)),
@@ -2488,6 +2489,7 @@ const compareByNumbersThenDate = (a, b) => {
 
                     const idx = sortedItems.findIndex(it => it.name === currentFilename);
                     if (idx < 0) return;
+                    if (C.disableAutoplay) return;
 
                     const nextItem = sortedItems[(idx + 1) % sortedItems.length];
                     if (!nextItem) return;
@@ -5054,6 +5056,44 @@ const compareByNumbersThenDate = (a, b) => {
             ]);
         });
 
+        let autoplayGuardObserver = null;
+        const ensureAutoplayGuard = () => {
+            if (document.body)
+                document.body.classList.toggle('vjs-no-autoplay', !!C.disableAutoplay);
+            if (!C.disableAutoplay || autoplayGuardObserver) return;
+            const apply = () => {
+                const show = document.querySelector('.file-show');
+                if (!show) return;
+                const button = show.querySelector('.bar button[aria-pressed]');
+                if (!button) return;
+                button.style.display = 'none';
+                // HFS wraps the switch in its own <div>; leaving that empty
+                // wrapper in the flex row creates one extra gap next to Help.
+                const wrapper = button.parentElement;
+                if (wrapper && !wrapper.classList.contains('controls'))
+                    wrapper.style.display = 'none';
+                if (button.getAttribute('aria-pressed') === 'true') {
+                    try { button.click(); } catch (e) {}
+                }
+            };
+            autoplayGuardObserver = new MutationObserver(apply);
+            autoplayGuardObserver.observe(document.body, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['aria-pressed'],
+            });
+            document.addEventListener('keydown', (event) => {
+                if (!C.disableAutoplay) return;
+                if (event.ctrlKey || event.metaKey || event.altKey) return;
+                if (String(event.key).toLowerCase() !== 'a') return;
+                if (!document.querySelector('.file-show')) return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+            }, true);
+            apply();
+        };
+
         const onVideoFileShow = (params) => {
             const { entry } = params;
             const ext = entry.n.substring(entry.n.lastIndexOf('.')).toLowerCase();
@@ -5079,6 +5119,7 @@ const compareByNumbersThenDate = (a, b) => {
 
         ensureDialogCloseObserver();
         ensureHfsStateWatch();
+        ensureAutoplayGuard();
 
     } else {
         console.error("VideoJS Plugin: React/Preact not found on window or HFS. Plugin execution aborted.");
