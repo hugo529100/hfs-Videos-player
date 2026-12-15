@@ -64,6 +64,14 @@ video.vjs-tech:focus-visible {
   text-align: center;
 }
 
+/* Keep the folder list behind the player out of layout/paint while a video is
+   open. This is the list HFS refreshes after delete/cut; hiding its rendering
+   prevents a huge folder from blocking the next video. */
+body:has(.file-show .vjs-player-wrapper) ul.dir {
+  content-visibility: hidden !important;
+  contain-intrinsic-size: auto 1000px;
+}
+
 /* Day mode: use dark grey rather than the deep/black night background. */
 .theme-light .video-js,
 .video-js.theme-light {

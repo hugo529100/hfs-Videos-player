@@ -72,7 +72,7 @@
         const isLoggedIn = () => !!(window.HFS && window.HFS.state && window.HFS.state.username);
 
         const BRAKE_SEEK_THRESHOLD = 30;
-        const VIDEO_EXTS = ['.mp4', '.webm', '.ogv', '.mov'];
+        const VIDEO_EXTS = ['.mp4', '.webm', '.ogv', '.mov', '.m4v', '.mkv', '.m3u8', '.ts', '.m2ts', '.mpd', '.strm'];
 
         // ============================================================
         // === Fast-forward seeking (smooth seek) ===
@@ -1229,11 +1229,14 @@ const compareByNumbersThenDate = (a, b) => {
             if (src.startsWith('blob:') || src.startsWith('data:')) return 'video/mp4';
             const cleanSrc = src.split('?')[0];
             const ext = cleanSrc.substring(cleanSrc.lastIndexOf('.')).toLowerCase();
-            if (ext === '.webm') return 'video/webm';
+            if (ext === '.webm' || ext === '.strm') return 'video/webm';
             if (ext === '.ogv' || ext === '.ogg') return 'video/ogg';
+            if (ext === '.m4v') return 'video/mp4';
             if (C.enableHLS) {
                 if (ext === '.mkv') return 'video/x-matroska';
                 if (ext === '.m3u8') return 'application/x-mpegURL';
+                if (ext === '.ts' || ext === '.m2ts') return 'video/mp2t';
+                if (ext === '.mpd') return 'application/dash+xml';
             }
             return 'video/mp4';
         }
@@ -1588,7 +1591,7 @@ const compareByNumbersThenDate = (a, b) => {
             if (!name) return false;
             const ext = name.substring(name.lastIndexOf('.')).toLowerCase();
             return VIDEO_EXTS.includes(ext)
-                || (C.enableHLS && (ext === '.m3u8' || ext === '.mkv'));
+                || (C.enableHLS && (ext === '.m3u8' || ext === '.mkv' || ext === '.ts' || ext === '.m2ts' || ext === '.mpd'));
         };
 
         const toPlaylistTimestamp = (v) => {
@@ -1600,8 +1603,12 @@ const compareByNumbersThenDate = (a, b) => {
         const entryToPlaylistItem = (it, folderUri) => {
             const name = it && (it.n || it.name);
             if (!name || !isVideoName(name)) return null;
+            const displayName = /\/CloudMusics\/TV\//.test(String(folderUri || '')) && /\.webm$/i.test(name)
+                ? name.replace(/\.webm$/i, '')
+                : name;
             return {
                 name,
+                displayName,
                 url: folderUri + name,
                 size: (it.s !== undefined && it.s !== null) ? it.s : (it.size !== undefined ? it.size : null),
                 mtime: toPlaylistTimestamp(it.m),
@@ -3276,7 +3283,7 @@ const compareByNumbersThenDate = (a, b) => {
                             },
                         }, (isCurrent && loopCurrent ? '₪\uFE0E' : '▶\uFE0E') + (hasIntroSkip ? '|' : '')),
                         h('span', { className: 'vjs-playlist-item-name' }, [
-                            h('span', { className: 'vjs-playlist-item-name-text', key: 'name' }, item.name),
+                            h('span', { className: 'vjs-playlist-item-name-text', key: 'name' }, item.displayName || item.name),
                             (item.episode || item.comment) && h('span', { className: 'vjs-playlist-item-meta', key: 'meta' }, [
                                 item.episode && h('span', { className: 'vjs-playlist-item-episode', key: 'ep' }, item.episode),
                                 item.episode && item.comment && h('span', { className: 'vjs-playlist-item-meta-space', key: 'sp' }, ' '),
@@ -4191,6 +4198,11 @@ const compareByNumbersThenDate = (a, b) => {
             // Fallback: play via ?ffmpeg=hls + hls.js (mirrors unsupported-videos main.js).
             const playViaHls = async (player, originalSrc) => {
                 if (!player || player.isDisposed() || !originalSrc) return;
+                // CloudMusics TV is a native browser stream. Never divert it to
+                // the generic unsupported-format transcoder, which would decode
+                // the already-browser-ready WebM a second time.
+                if (/\/CloudMusics\/TV\//.test(String(originalSrc))
+                    || /\/CloudMusics\/Bilibili-Music\/.*\.mp4/i.test(String(originalSrc))) return;
                 destroyHls();
 
                 const url = new URL(originalSrc, location.href);
@@ -4256,6 +4268,14 @@ const compareByNumbersThenDate = (a, b) => {
             };
 
             const handlePlaybackError = (player, message = "Video format not supported.") => {
+                if (/\/CloudMusics\/TV\//.test(String(props.src || ''))
+                    || /\/CloudMusics\/Bilibili-Music\/.*\.mp4/i.test(String(props.src || ''))) {
+                    if (!errorShownRef.current) {
+                        errorShownRef.current = true;
+                        notify(player, 'TV stream unavailable; no transcode attempted.', 'error', 0);
+                    }
+                    return;
+                }
                 // Try fMP4 transcoding first (existing behaviour).
                 if (C.enable_ffmpeg_transcoding && !isConvertingRef.current) {
                     console.log("[VideoJS] Unsupported video detected. Switching to streaming conversion...");
@@ -5056,6 +5076,34 @@ const compareByNumbersThenDate = (a, b) => {
             ]);
         });
 
+        let backgroundReloadIsolation = false;
+        const ensureBackgroundReloadIsolation = () => {
+            if (backgroundReloadIsolation) return;
+            backgroundReloadIsolation = true;
+            if (!window.HFS || typeof HFS.reloadList !== 'function' || HFS.__vjsReloadWrapped)
+                return;
+            const nativeReloadList = HFS.reloadList.bind(HFS);
+            const playerVisible = () => !!document.querySelector('.vjs-player-wrapper');
+            let seenAt = 0;
+            HFS.reloadList = function (...args) {
+                // HFS's fileShow delete handler refreshes the folder page. The
+                // normal list delete path only removes the row from state.list;
+                // do the same here and drop the refresh instead of running it
+                // after the player closes.
+                if (playerVisible() || Date.now() - seenAt < 2000)
+                    return Promise.resolve();
+                return nativeReloadList(...args);
+            };
+            HFS.__vjsReloadWrapped = true;
+            let wasVisible = playerVisible();
+            new MutationObserver(() => {
+                const visible = playerVisible();
+                if (visible || wasVisible)
+                    seenAt = Date.now();
+                wasVisible = visible;
+            }).observe(document.body, { childList: true, subtree: true });
+        };
+
         let autoplayGuardObserver = null;
         const ensureAutoplayGuard = () => {
             if (document.body)
@@ -5109,7 +5157,7 @@ const compareByNumbersThenDate = (a, b) => {
         const onVideoFileShow = (params) => {
             const { entry } = params;
             const ext = entry.n.substring(entry.n.lastIndexOf('.')).toLowerCase();
-            const isVideo = VIDEO_EXTS.includes(ext) || (C.enableHLS && (ext === '.m3u8' || ext === '.mkv'));
+            const isVideo = VIDEO_EXTS.includes(ext) || (C.enableHLS && (ext === '.m3u8' || ext === '.mkv' || ext === '.ts' || ext === '.m2ts' || ext === '.mpd'));
 
             if (!isVideo) return;
 
@@ -5131,6 +5179,7 @@ const compareByNumbersThenDate = (a, b) => {
 
         ensureDialogCloseObserver();
         ensureHfsStateWatch();
+        ensureBackgroundReloadIsolation();
         ensureAutoplayGuard();
 
     } else {
