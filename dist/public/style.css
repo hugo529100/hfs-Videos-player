@@ -1717,8 +1717,6 @@ body.vjs-playlist-resizing {
   opacity: 0.6;
   transition: background 0.12s, opacity 0.12s;
   border-left: 2px solid transparent;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 32px;
 }
 
 .vjs-playlist-item:hover {
