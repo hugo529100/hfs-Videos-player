@@ -395,6 +395,17 @@
 
         const playlistSnapshots = new Map();
         const playlistRefreshInFlight = new Map();
+        const rafCoalesce = (fn) => {
+            let queued = false;
+            return (...args) => {
+                if (queued) return;
+                queued = true;
+                requestAnimationFrame(() => {
+                    queued = false;
+                    fn(...args);
+                });
+            };
+        };
 
         const introSkipNamesByFolder = new Map();
         const introSkipNamesInFlight = new Map();
@@ -729,7 +740,7 @@ html.${PLAYBACK_ROOT_CLASS} * {
                 playbackMemoryGuard.enter();
             }
 
-            fileShowCloseObserver = new MutationObserver(() => {
+            fileShowCloseObserver = new MutationObserver(rafCoalesce(() => {
                 const has = document.querySelectorAll('.file-show').length > 0;
 
                 if (hadFileShow !== has) {
@@ -754,7 +765,7 @@ html.${PLAYBACK_ROOT_CLASS} * {
                     }
                 }
                 hadFileShow = has;
-            });
+            }));
 
             fileShowCloseObserver.observe(document.body, { childList: true, subtree: true });
         };
@@ -2014,13 +2025,13 @@ const compareByNumbersThenDate = (a, b) => {
 
             let hadActionDialog = countActionDialogs() > 0;
 
-            dialogCloseObserver = new MutationObserver(() => {
+            dialogCloseObserver = new MutationObserver(rafCoalesce(() => {
                 const nowHas = countActionDialogs() > 0;
                 if (hadActionDialog && !nowHas) {
                     syncCurrentPlaylistFromHfs(150);
                 }
                 hadActionDialog = nowHas;
-            });
+            }));
 
             dialogCloseObserver.observe(document.body, { childList: true, subtree: true });
         };
@@ -2031,21 +2042,31 @@ const compareByNumbersThenDate = (a, b) => {
             let lastJson = '';
 
             const check = () => {
+                if (!document.querySelector('.vjs-player-wrapper')) return;
+                if (document.visibilityState === 'hidden') return;
                 const list = (window.HFS && window.HFS.state && window.HFS.state.list) || [];
                 if (!list.length) return;
-                const json = JSON.stringify(list.map(e => ({
-                    n: e && (e.n || e.name),
-                    c: (e && e.comment) || '',
-                    s: e && e.s
-                })));
-                if (lastJson && json !== lastJson) {
+                const parts = new Array(list.length);
+                for (let i = 0; i < list.length; i++) {
+                    const e = list[i];
+                    parts[i] = (e && (e.n || e.name)) + '\u0001' +
+                        ((e && e.comment) || '') + '\u0001' + (e && e.s);
+                }
+                const signature = parts.join('\u0002');
+                if (lastJson && signature !== lastJson) {
                     syncCurrentPlaylistFromHfs(80);
                 }
-                lastJson = json;
+                lastJson = signature;
             };
 
             check();
-            hfsStateWatch = setInterval(check, 800);
+            hfsStateWatch = setInterval(check, 2000);
+            if (window.HFS && typeof window.HFS.watchState === 'function') {
+                window.HFS.watchState('list', () => {
+                    if (document.querySelector('.vjs-player-wrapper'))
+                        syncCurrentPlaylistFromHfs(80);
+                });
+            }
         };
 
         const PlaylistPanel = ({ src, playerRef, open, portrait, onClose, controlsLocked, onToggleControlsLocked, onRegisterNav, onRegisterFailure }) => {
@@ -5096,12 +5117,12 @@ const compareByNumbersThenDate = (a, b) => {
             };
             HFS.__vjsReloadWrapped = true;
             let wasVisible = playerVisible();
-            new MutationObserver(() => {
+            new MutationObserver(rafCoalesce(() => {
                 const visible = playerVisible();
                 if (visible || wasVisible)
                     seenAt = Date.now();
                 wasVisible = visible;
-            }).observe(document.body, { childList: true, subtree: true });
+            })).observe(document.body, { childList: true, subtree: true });
         };
 
         let autoplayGuardObserver = null;
@@ -5136,7 +5157,7 @@ const compareByNumbersThenDate = (a, b) => {
                     try { button.click(); } catch (e) { }
                 }
             };
-            autoplayGuardObserver = new MutationObserver(apply);
+            autoplayGuardObserver = new MutationObserver(rafCoalesce(apply));
             autoplayGuardObserver.observe(document.body, {
                 childList: true,
                 subtree: true,
