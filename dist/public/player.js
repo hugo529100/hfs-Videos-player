@@ -2517,7 +2517,6 @@ const compareByNumbersThenDate = (a, b) => {
 
                     const idx = sortedItems.findIndex(it => it.name === currentFilename);
                     if (idx < 0) return;
-                    if (C.disableAutoplay) return;
 
                     const nextItem = sortedItems[(idx + 1) % sortedItems.length];
                     if (!nextItem) return;

@@ -1,5 +1,5 @@
 exports.description = "A lightweight Video.js player for HFS with stable playlist navigation, per-video intro-skip memory, built-in FFmpeg or unsupported-videos decoding, subtitle integration, resume playback, keyboard shortcuts and mobile gestures.";
-exports.version = 5.8;
+exports.version = 5.9;
 exports.apiRequired = 12.92; // customRest (intro-skip cache API)
 exports.repo = "hugo529100/hfs-Videos-player";
 exports.frontend_css = [
@@ -42,8 +42,8 @@ exports.config = {
     disableAutoplay: {
         showIf: x => x.config_tab === 'general',
         type: 'boolean', defaultValue: true,
-        label: "Disable Autoplay Switching",
-        helperText: "Hides HFS's Show autoplay button, forces it off, and stops automatically switching to the next video when the current one ends.",
+        label: "Hide HFS Autoplay Switch",
+        helperText: "Hides HFS's Show autoplay button and forces its timed switching off. The playlist still advances to the next video after the current one ends.",
         frontend: true
     },
     inactivityTimeout: {
